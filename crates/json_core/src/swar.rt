@@ -1,0 +1,178 @@
+//! Pure-Rattle 64-bit SWAR scanners for RFC 8259 whitespace and plain ASCII string runs.
+//!
+//! All byte-lane predicates are borrow-free (exact per byte lane, zero false positives or
+//! false negatives) and use only safe bounds-checked `u64::from_le_bytes` loads.
+
+const HI: u64 = 0x8080_8080_8080_8080;
+const MASK7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+const ADD_LT20: u64 = 0x6060_6060_6060_6060;
+
+const SPLAT_SPACE: u64 = 0x2020_2020_2020_2020;
+const SPLAT_TAB: u64 = 0x0909_0909_0909_0909;
+const SPLAT_LF: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+const SPLAT_CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
+const SPLAT_QUOTE: u64 = 0x2222_2222_2222_2222;
+const SPLAT_BSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+/// Borrow-free lane mask: sets bit 7 (`0x80`) in every byte lane that equals `0x00`.
+#[total]
+fn eq_zero_lanes(x: u64) -> u64 {
+    let nz = x | (x & MASK7F).wrapping_add(MASK7F);
+    (!nz) & HI
+}
+
+/// Borrow-free lane mask: sets bit 7 (`0x80`) in every byte lane that equals `splat & 0xFF`.
+#[total]
+fn eq_byte_lanes(w: u64, splat: u64) -> u64 {
+    eq_zero_lanes(w ^ splat)
+}
+
+/// Returns a lane mask with bit 7 set for every byte that is NOT RFC 8259 whitespace
+/// (`0x20`, `0x09`, `0x0A`, `0x0D`).
+#[total]
+fn non_ws_lanes(w: u64) -> u64 {
+    let is_ws = eq_byte_lanes(w, SPLAT_SPACE)
+        | eq_byte_lanes(w, SPLAT_TAB)
+        | eq_byte_lanes(w, SPLAT_LF)
+        | eq_byte_lanes(w, SPLAT_CR);
+    (!is_ws) & HI
+}
+
+/// Returns a lane mask with bit 7 set for every byte requiring slow-path handling inside a
+/// JSON string: `< 0x20`, `>= 0x80`, `b'"'`, or `b'\\'`.
+#[total]
+fn special_string_lanes(w: u64) -> u64 {
+    let lt_20 = (!((w & MASK7F).wrapping_add(ADD_LT20))) & HI;
+    let non_ascii = w & HI;
+    let quote = eq_byte_lanes(w, SPLAT_QUOTE);
+    let bslash = eq_byte_lanes(w, SPLAT_BSLASH);
+    (lt_20 | non_ascii | quote | bslash) & HI
+}
+
+/// Returns the index (`0..=7`) of the lowest byte lane whose bit 7 is set in `mask`.
+/// If `mask == 0`, returns `7`.
+#[total]
+fn first_hi_byte(mask: u64) -> usize
+    ensures bounded { result < 8 }
+{
+    if (mask & 0x0000_0000_FFFF_FFFF) != 0 {
+        if (mask & 0x0000_0000_0000_FFFF) != 0 {
+            if (mask & 0x0000_0000_0000_00FF) != 0 {
+                0
+            } else {
+                1
+            }
+        } else if (mask & 0x0000_0000_00FF_0000) != 0 {
+            2
+        } else {
+            3
+        }
+    } else if (mask & 0x0000_FFFF_0000_0000) != 0 {
+        if (mask & 0x0000_00FF_0000_0000) != 0 {
+            4
+        } else {
+            5
+        }
+    } else if (mask & 0x00FF_0000_0000_0000) != 0 {
+        6
+    } else {
+        7
+    }
+}
+
+#[total]
+fn load_u64_le(input: &[u8], pos: usize) -> u64
+    requires in_bounds { pos + 8 ≤ length input.now }
+{
+    u64::from_le_bytes([
+        input[pos],
+        input[pos + 1],
+        input[pos + 2],
+        input[pos + 3],
+        input[pos + 4],
+        input[pos + 5],
+        input[pos + 6],
+        input[pos + 7],
+    ])
+}
+
+#[total]
+pub(crate) fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+}
+
+/// Advances `pos` past any contiguous run of RFC 8259 whitespace (` `, `\t`, `\n`, `\r`).
+#[total]
+pub(crate) fn skip_ws(input: &[u8], mut pos: usize) -> usize
+    requires pos_le { pos ≤ length input.now }
+    ensures mono { (pos ≤ result) × (result ≤ length input.now) }
+{
+    let len = input.len();
+    while len - pos >= 8 {
+        let w = load_u64_le(input, pos);
+        let bad = non_ws_lanes(w);
+        if bad != 0 {
+            return pos + first_hi_byte(bad);
+        }
+        pos += 8;
+    }
+    while pos < len && is_ws(input[pos]) {
+        pos += 1;
+    }
+    pos
+}
+
+/// Advances `pos` past any contiguous run of plain unescaped ASCII JSON string bytes
+/// (`0x20 <= b < 0x80`, `b != '"'`, `b != '\\'`).
+#[total]
+pub(crate) fn skip_plain_string(input: &[u8], mut pos: usize) -> usize
+    requires pos_le { pos ≤ length input.now }
+    ensures mono { (pos ≤ result) × (result ≤ length input.now) }
+{
+    let len = input.len();
+    while len - pos >= 8 {
+        let w = load_u64_le(input, pos);
+        let spec = special_string_lanes(w);
+        if spec != 0 {
+            return pos + first_hi_byte(spec);
+        }
+        pos += 8;
+    }
+    while pos < len {
+        let b = input[pos];
+        if b < 0x20 || b >= 0x80 || b == b'"' || b == b'\\' {
+            return pos;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+/// Advances `pos` past plain unescaped ASCII bytes inside an inner string slice (used by
+/// `unescape_string`), stopping at `< 0x20`, `>= 0x80`, or `'\\'`.
+#[total]
+pub(crate) fn skip_plain_unescape(input: &[u8], mut pos: usize) -> usize
+    requires pos_le { pos ≤ length input.now }
+    ensures mono { (pos ≤ result) × (result ≤ length input.now) }
+{
+    let len = input.len();
+    while len - pos >= 8 {
+        let w = load_u64_le(input, pos);
+        let lt_20 = (!((w & MASK7F).wrapping_add(ADD_LT20))) & HI;
+        let non_ascii = w & HI;
+        let bslash = eq_byte_lanes(w, SPLAT_BSLASH);
+        let spec = (lt_20 | non_ascii | bslash) & HI;
+        if spec != 0 {
+            return pos + first_hi_byte(spec);
+        }
+        pos += 8;
+    }
+    while pos < len {
+        let b = input[pos];
+        if b < 0x20 || b >= 0x80 || b == b'\\' {
+            return pos;
+        }
+        pos += 1;
+    }
+    pos
+}

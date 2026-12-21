@@ -1,0 +1,168 @@
+//! Core tape, error, limit, and stats types for `json_core`.
+
+pub const TAG_NULL: u8 = 0;
+pub const TAG_FALSE: u8 = 1;
+pub const TAG_TRUE: u8 = 2;
+pub const TAG_NUMBER: u8 = 3;
+pub const TAG_STRING: u8 = 4;
+pub const TAG_KEY: u8 = 5;
+pub const TAG_ARRAY_START: u8 = 6;
+pub const TAG_ARRAY_END: u8 = 7;
+pub const TAG_OBJECT_START: u8 = 8;
+pub const TAG_OBJECT_END: u8 = 9;
+
+pub const FLAG_HAS_ESCAPE: u8 = 1;
+pub const FLAG_IS_FLOAT: u8 = 1;
+
+pub const ERR_OK: u32 = 0;
+pub const ERR_UNEXPECTED_EOF: u32 = 1;
+pub const ERR_UNEXPECTED_BYTE: u32 = 2;
+pub const ERR_TRAILING_DATA: u32 = 3;
+pub const ERR_INVALID_UTF8: u32 = 4;
+pub const ERR_INVALID_ESCAPE: u32 = 5;
+pub const ERR_INVALID_SURROGATE: u32 = 6;
+pub const ERR_CONTROL_CHAR: u32 = 7;
+pub const ERR_INVALID_NUMBER: u32 = 8;
+pub const ERR_INVALID_LITERAL: u32 = 9;
+pub const ERR_DEPTH_LIMIT: u32 = 10;
+pub const ERR_NODE_LIMIT: u32 = 11;
+pub const ERR_INVALID_POINTER: u32 = 12;
+pub const ERR_NULL_POINTER: u32 = 13;
+pub const ERR_NOT_FOUND: u32 = 14;
+
+pub const DEFAULT_MAX_DEPTH: usize = 1024;
+pub const DEFAULT_MAX_NODES: usize = 67_108_864;
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+#[repr(C)]
+pub struct TapeNode {
+    pub tag: u8,
+    pub flags: u8,
+    pub pad: u16,
+    pub count: u32,
+    pub start: usize,
+    pub end: usize,
+    pub extra: usize,
+}
+
+#[derive(Drop)]
+pub struct Tape {
+    pub nodes: Vec<TapeNode>,
+    pub max_depth: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+#[repr(C)]
+pub struct JsonError {
+    pub code: u32,
+    pub pad: u32,
+    pub offset: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct ParseLimits {
+    pub max_depth: usize,
+    pub max_nodes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct TapeStats {
+    pub node_count: usize,
+    pub object_count: usize,
+    pub array_count: usize,
+    pub string_count: usize,
+    pub number_count: usize,
+    pub bool_count: usize,
+    pub null_count: usize,
+    pub max_depth: usize,
+}
+
+impl JsonError {
+    #[total]
+    pub fn new(code: u32, offset: usize) -> JsonError {
+        JsonError {
+            code,
+            pad: 0,
+            offset,
+        }
+    }
+}
+
+impl ParseLimits {
+    #[total]
+    pub fn default_limits() -> ParseLimits {
+        ParseLimits {
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: DEFAULT_MAX_NODES,
+        }
+    }
+}
+
+impl TapeNode {
+    #[total]
+    pub(crate) fn new(
+        tag: u8,
+        flags: u8,
+        count: u32,
+        start: usize,
+        end: usize,
+        extra: usize,
+    ) -> TapeNode
+        ensures fields {
+            (result.tag ≡ tag)
+            × (result.flags ≡ flags)
+            × (result.pad ≡ 0)
+            × (result.count ≡ count)
+            × (result.start ≡ start)
+            × (result.end ≡ end)
+            × (result.extra ≡ extra)
+        }
+    {
+        TapeNode {
+            tag,
+            flags,
+            pad: 0,
+            count,
+            start,
+            end,
+            extra,
+        }
+    }
+}
+
+#[total]
+pub fn error_message(code: u32) -> &'static str {
+    if code == ERR_OK {
+        "ok"
+    } else if code == ERR_UNEXPECTED_EOF {
+        "unexpected end of input"
+    } else if code == ERR_UNEXPECTED_BYTE {
+        "unexpected byte"
+    } else if code == ERR_TRAILING_DATA {
+        "trailing data after JSON value"
+    } else if code == ERR_INVALID_UTF8 {
+        "invalid UTF-8 sequence"
+    } else if code == ERR_INVALID_ESCAPE {
+        "invalid escape sequence"
+    } else if code == ERR_INVALID_SURROGATE {
+        "invalid UTF-16 surrogate"
+    } else if code == ERR_CONTROL_CHAR {
+        "unescaped control character in string"
+    } else if code == ERR_INVALID_NUMBER {
+        "invalid number"
+    } else if code == ERR_INVALID_LITERAL {
+        "invalid literal"
+    } else if code == ERR_DEPTH_LIMIT {
+        "maximum nesting depth exceeded"
+    } else if code == ERR_NODE_LIMIT {
+        "maximum node count exceeded"
+    } else if code == ERR_INVALID_POINTER {
+        "invalid JSON pointer or path"
+    } else if code == ERR_NULL_POINTER {
+        "null pointer with non-zero length"
+    } else if code == ERR_NOT_FOUND {
+        "value not found"
+    } else {
+        "unknown error"
+    }
+}

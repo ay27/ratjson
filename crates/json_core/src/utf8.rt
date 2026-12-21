@@ -1,0 +1,255 @@
+//! Strict RFC 3629 UTF-8 validation and JSON escape / UTF-16 surrogate pair decoding.
+//!
+//! Policy (shared identically by `validate`, `parse`, and `unescape_string`):
+//! - Unescaped bytes `< 0x20` are rejected with `ERR_CONTROL_CHAR`.
+//! - Overlong UTF-8 sequences, UTF-16 surrogates (U+D800..=U+DFFF), and code points
+//!   above U+10FFFF are rejected with `ERR_INVALID_UTF8`.
+//! - Valid UTF-16 surrogate pairs (`\uD800..=\uDBFF\uDC00..=\uDFFF`) are accepted and
+//!   decoded to 4-byte UTF-8.
+//! - Lone high or low UTF-16 surrogates are rejected with `ERR_INVALID_SURROGATE`.
+//! - `0x7F` (DEL) is accepted as a plain string byte per RFC 8259.
+
+use crate::swar::skip_plain_unescape;
+use crate::types::{
+    ERR_CONTROL_CHAR, ERR_INVALID_ESCAPE, ERR_INVALID_SURROGATE, ERR_INVALID_UTF8,
+    ERR_UNEXPECTED_EOF, JsonError,
+};
+
+#[total]
+fn is_cont(b: u8) -> bool {
+    b >= 0x80 && b <= 0xBF
+}
+
+#[total]
+fn hex_digit(b: u8) -> Option<u32> {
+    if b >= b'0' && b <= b'9' {
+        Some((b - b'0') as u32)
+    } else if b >= b'a' && b <= b'f' {
+        Some((b - b'a' + 10) as u32)
+    } else if b >= b'A' && b <= b'F' {
+        Some((b - b'A' + 10) as u32)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn parse_hex4(input: &[u8], pos: usize) -> Result<u32, JsonError>
+    requires pos_le { pos ≤ length input.now }
+{
+    let len = input.len();
+    if len - pos < 4 {
+        return Err(JsonError::new(ERR_UNEXPECTED_EOF, pos));
+    }
+    let d0 = match hex_digit(input[pos]) {
+        Some(v) => v,
+        None => return Err(JsonError::new(ERR_INVALID_ESCAPE, pos)),
+    };
+    let d1 = match hex_digit(input[pos + 1]) {
+        Some(v) => v,
+        None => return Err(JsonError::new(ERR_INVALID_ESCAPE, pos + 1)),
+    };
+    let d2 = match hex_digit(input[pos + 2]) {
+        Some(v) => v,
+        None => return Err(JsonError::new(ERR_INVALID_ESCAPE, pos + 2)),
+    };
+    let d3 = match hex_digit(input[pos + 3]) {
+        Some(v) => v,
+        None => return Err(JsonError::new(ERR_INVALID_ESCAPE, pos + 3)),
+    };
+    Ok((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+/// Validates a single multi-byte UTF-8 sequence starting at `pos` (where `input[pos] >= 0x80`).
+/// Returns the index immediately after the sequence (`pos + 2`, `pos + 3`, or `pos + 4`).
+#[total]
+pub(crate) fn validate_utf8_multibyte(input: &[u8], pos: usize) -> Result<usize, JsonError>
+    requires in_bounds { pos < length input.now }
+    ensures advances { (next : _) → result ≡ Ok next → (pos < next) × (next ≤ length input.now) }
+{
+    let len = input.len();
+    let rem = len - pos;
+    let b0 = input[pos];
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if rem < 2 {
+            return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+        }
+        let b1 = input[pos + 1];
+        if !is_cont(b1) {
+            return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+        }
+        Ok(pos + 2)
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+        if rem < 3 {
+            return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+        }
+        let b1 = input[pos + 1];
+        let b2 = input[pos + 2];
+        if !is_cont(b2) {
+            return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+        }
+        if b0 == 0xE0 {
+            if b1 < 0xA0 || b1 > 0xBF {
+                return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+            }
+        } else if b0 == 0xED {
+            if b1 < 0x80 || b1 > 0x9F {
+                return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+            }
+        } else if !is_cont(b1) {
+            return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+        }
+        Ok(pos + 3)
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+        if rem < 4 {
+            return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+        }
+        let b1 = input[pos + 1];
+        let b2 = input[pos + 2];
+        let b3 = input[pos + 3];
+        if !is_cont(b2) || !is_cont(b3) {
+            return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+        }
+        if b0 == 0xF0 {
+            if b1 < 0x90 || b1 > 0xBF {
+                return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+            }
+        } else if b0 == 0xF4 {
+            if b1 < 0x80 || b1 > 0x8F {
+                return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+            }
+        } else if !is_cont(b1) {
+            return Err(JsonError::new(ERR_INVALID_UTF8, pos));
+        }
+        Ok(pos + 4)
+    } else {
+        Err(JsonError::new(ERR_INVALID_UTF8, pos))
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct EscapeOut {
+    pub next: usize,
+    pub cp: u32,
+}
+
+/// Validates a JSON escape sequence starting at `pos` (where `input[pos] == b'\\'`).
+/// Returns `(next_pos, decoded_codepoint)` where `decoded_codepoint` is a valid Unicode
+/// scalar value (`<= 0x10FFFF` and not in `0xD800..=0xDFFF`).
+#[total]
+pub(crate) fn parse_escape(input: &[u8], pos: usize) -> Result<EscapeOut, JsonError>
+    requires in_bounds { pos < length input.now }
+    ensures advances { (out : _) → result ≡ Ok out → (pos < out.next) × (out.next ≤ length input.now) }
+{
+    let len = input.len();
+    if len - pos < 2 {
+        return Err(JsonError::new(ERR_UNEXPECTED_EOF, pos));
+    }
+    let esc = input[pos + 1];
+    if esc == b'"' {
+        Ok(EscapeOut { next: pos + 2, cp: 0x22 })
+    } else if esc == b'\\' {
+        Ok(EscapeOut { next: pos + 2, cp: 0x5C })
+    } else if esc == b'/' {
+        Ok(EscapeOut { next: pos + 2, cp: 0x2F })
+    } else if esc == b'b' {
+        Ok(EscapeOut { next: pos + 2, cp: 0x08 })
+    } else if esc == b'f' {
+        Ok(EscapeOut { next: pos + 2, cp: 0x0C })
+    } else if esc == b'n' {
+        Ok(EscapeOut { next: pos + 2, cp: 0x0A })
+    } else if esc == b'r' {
+        Ok(EscapeOut { next: pos + 2, cp: 0x0D })
+    } else if esc == b't' {
+        Ok(EscapeOut { next: pos + 2, cp: 0x09 })
+    } else if esc == b'u' {
+        if len - pos < 6 {
+            return Err(JsonError::new(ERR_UNEXPECTED_EOF, pos + 2));
+        }
+        let cu = parse_hex4(input, pos + 2)?;
+        let after_first = pos + 6;
+        if cu >= 0xD800 && cu <= 0xDBFF {
+            if len - after_first < 6 {
+                return Err(JsonError::new(ERR_INVALID_SURROGATE, pos));
+            }
+            if input[after_first] != b'\\' || input[after_first + 1] != b'u' {
+                return Err(JsonError::new(ERR_INVALID_SURROGATE, pos));
+            }
+            let lo = parse_hex4(input, after_first + 2)?;
+            if lo < 0xDC00 || lo > 0xDFFF {
+                return Err(JsonError::new(ERR_INVALID_SURROGATE, pos));
+            }
+            let hi_part = (cu - 0xD800) * 1024;
+            let lo_part = lo - 0xDC00;
+            let cp = 0x10000 + hi_part + lo_part;
+            Ok(EscapeOut { next: after_first + 6, cp })
+        } else if cu >= 0xDC00 && cu <= 0xDFFF {
+            Err(JsonError::new(ERR_INVALID_SURROGATE, pos))
+        } else {
+            Ok(EscapeOut { next: after_first, cp: cu })
+        }
+    } else {
+        Err(JsonError::new(ERR_INVALID_ESCAPE, pos))
+    }
+}
+
+/// Validates a JSON escape sequence without returning the decoded codepoint (fast path).
+#[total]
+pub(crate) fn validate_escape(input: &[u8], pos: usize) -> Result<usize, JsonError>
+    requires in_bounds { pos < length input.now }
+    ensures advances { (next : _) → result ≡ Ok next → (pos < next) × (next ≤ length input.now) }
+{
+    let out = parse_escape(input, pos)?;
+    Ok(out.next)
+}
+
+#[total]
+fn push_utf8_scalar(out: &mut Vec<u8>, cp: u32) {
+    if cp <= 0x7F {
+        out.push(cp as u8);
+    } else if cp <= 0x7FF {
+        out.push((0xC0 | (cp >> 6)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else if cp <= 0xFFFF {
+        out.push((0xE0 | (cp >> 12)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else if cp <= 0x10FFFF {
+        out.push((0xF0 | (cp >> 18)) as u8);
+        out.push((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    }
+}
+
+/// Unescapes the inner slice of a JSON string (excluding surrounding double quotes) into
+/// strict UTF-8 bytes.
+#[total]
+pub fn unescape_string(raw: &[u8]) -> Result<Vec<u8>, JsonError> {
+    let len = raw.len();
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let mut pos: usize = 0;
+    while pos < len {
+        let plain_end = skip_plain_unescape(raw, pos);
+        if plain_end > pos {
+            out.extend_from_slice(&raw[pos..plain_end]);
+            pos = plain_end;
+        }
+        if pos >= len {
+            break;
+        }
+        let b = raw[pos];
+        if b == b'\\' {
+            let esc_out = parse_escape(raw, pos)?;
+            push_utf8_scalar(&mut out, esc_out.cp);
+            pos = esc_out.next;
+        } else if b < 0x20 {
+            return Err(JsonError::new(ERR_CONTROL_CHAR, pos));
+        } else {
+            let next = validate_utf8_multibyte(raw, pos)?;
+            out.extend_from_slice(&raw[pos..next]);
+            pos = next;
+        }
+    }
+    Ok(out)
+}

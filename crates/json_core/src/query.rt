@@ -1,0 +1,314 @@
+//! RFC 6901 JSON Pointer and dotted/bracketed path query over a parsed `Tape`.
+
+use crate::types::{
+    ERR_INVALID_POINTER, ERR_NOT_FOUND, FLAG_HAS_ESCAPE, JsonError, TAG_ARRAY_START, TAG_KEY,
+    TAG_OBJECT_START, Tape, TapeNode,
+};
+use crate::utf8::unescape_string;
+
+#[total]
+fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn parse_array_index(tok: &[u8]) -> Option<usize> {
+    let len = tok.len();
+    if len == 0 {
+        return None;
+    }
+    let b0 = tok[0];
+    if b0 == b'0' {
+        if len == 1 {
+            return Some(0);
+        }
+        return None;
+    }
+    if b0 < b'1' || b0 > b'9' {
+        return None;
+    }
+    let mut acc: usize = (b0 - b'0') as usize;
+    let mut i: usize = 1;
+    while i < len {
+        let b = tok[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let shifted = match acc.checked_mul(10) {
+            Some(v) => v,
+            None => return None,
+        };
+        acc = match shifted.checked_add((b - b'0') as usize) {
+            Some(v) => v,
+            None => return None,
+        };
+        i += 1;
+    }
+    Some(acc)
+}
+
+#[total]
+fn next_sibling_idx(nodes: &[TapeNode], val_idx: usize) -> usize {
+    let nlen = nodes.len();
+    if val_idx >= nlen {
+        return nlen;
+    }
+    let node = nodes[val_idx];
+    if (node.tag == TAG_ARRAY_START || node.tag == TAG_OBJECT_START)
+        && node.extra >= val_idx
+        && node.extra < nlen
+    {
+        node.extra + 1
+    } else {
+        val_idx + 1
+    }
+}
+
+#[total]
+fn key_matches(input: &[u8], node: TapeNode, target: &[u8]) -> bool {
+    if node.start > node.end || node.end > input.len() {
+        return false;
+    }
+    let raw = &input[node.start..node.end];
+    if (node.flags & FLAG_HAS_ESCAPE) == 0 {
+        eq_bytes(raw, target)
+    } else {
+        match unescape_string(raw) {
+            Ok(unesc) => eq_bytes(unesc.as_slice(), target),
+            Err(_) => false,
+        }
+    }
+}
+
+#[total]
+fn step_object(
+    input: &[u8],
+    nodes: &[TapeNode],
+    obj_idx: usize,
+    key: &[u8],
+    err_off: usize,
+) -> Result<usize, JsonError> {
+    let nlen = nodes.len();
+    if obj_idx >= nlen {
+        return Err(JsonError::new(ERR_NOT_FOUND, err_off));
+    }
+    let obj = nodes[obj_idx];
+    if obj.tag != TAG_OBJECT_START {
+        return Err(JsonError::new(ERR_NOT_FOUND, err_off));
+    }
+    let end_idx = if obj.extra < nlen { obj.extra } else { nlen };
+    let mut child = obj_idx + 1;
+    while child < end_idx {
+        let key_node = nodes[child];
+        if key_node.tag != TAG_KEY {
+            return Err(JsonError::new(ERR_NOT_FOUND, err_off));
+        }
+        let val_idx = child + 1;
+        if val_idx >= end_idx {
+            return Err(JsonError::new(ERR_NOT_FOUND, err_off));
+        }
+        if key_matches(input, key_node, key) {
+            return Ok(val_idx);
+        }
+        let next = next_sibling_idx(nodes, val_idx);
+        if next <= child {
+            break;
+        }
+        child = next;
+    }
+    Err(JsonError::new(ERR_NOT_FOUND, err_off))
+}
+
+#[total]
+fn step_array(
+    nodes: &[TapeNode],
+    arr_idx: usize,
+    target_elem: usize,
+    err_off: usize,
+) -> Result<usize, JsonError> {
+    let nlen = nodes.len();
+    if arr_idx >= nlen {
+        return Err(JsonError::new(ERR_NOT_FOUND, err_off));
+    }
+    let arr = nodes[arr_idx];
+    if arr.tag != TAG_ARRAY_START {
+        return Err(JsonError::new(ERR_NOT_FOUND, err_off));
+    }
+    let end_idx = if arr.extra < nlen { arr.extra } else { nlen };
+    let mut child = arr_idx + 1;
+    let mut elem_i: usize = 0;
+    while child < end_idx {
+        if elem_i == target_elem {
+            return Ok(child);
+        }
+        elem_i += 1;
+        let next = next_sibling_idx(nodes, child);
+        if next <= child {
+            break;
+        }
+        child = next;
+    }
+    Err(JsonError::new(ERR_NOT_FOUND, err_off))
+}
+
+#[total]
+fn step_container(
+    input: &[u8],
+    nodes: &[TapeNode],
+    cur_idx: usize,
+    tok: &[u8],
+    err_off: usize,
+) -> Result<usize, JsonError> {
+    if cur_idx >= nodes.len() {
+        return Err(JsonError::new(ERR_NOT_FOUND, err_off));
+    }
+    let tag = nodes[cur_idx].tag;
+    if tag == TAG_OBJECT_START {
+        step_object(input, nodes, cur_idx, tok, err_off)
+    } else if tag == TAG_ARRAY_START {
+        let idx = match parse_array_index(tok) {
+            Some(i) => i,
+            None => return Err(JsonError::new(ERR_NOT_FOUND, err_off)),
+        };
+        step_array(nodes, cur_idx, idx, err_off)
+    } else {
+        Err(JsonError::new(ERR_NOT_FOUND, err_off))
+    }
+}
+
+#[total]
+fn unescape_pointer_token(raw: &[u8], base_off: usize) -> Result<Vec<u8>, JsonError> {
+    let len = raw.len();
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let mut i: usize = 0;
+    while i < len {
+        let b = raw[i];
+        if b == b'~' {
+            if len - i < 2 {
+                return Err(JsonError::new(ERR_INVALID_POINTER, base_off.saturating_add(i)));
+            }
+            let next = raw[i + 1];
+            if next == b'0' {
+                out.push(b'~');
+            } else if next == b'1' {
+                out.push(b'/');
+            } else {
+                return Err(JsonError::new(ERR_INVALID_POINTER, base_off.saturating_add(i)));
+            }
+            i += 2;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluates an RFC 6901 JSON Pointer (e.g. `""`, `"/a/0/b"`, `"/a~1b/c~0d"`) against `tape`,
+/// returning the matching tape node index.
+#[total]
+pub fn query_pointer(input: &[u8], tape: &Tape, pointer: &[u8]) -> Result<usize, JsonError> {
+    let nodes = tape.nodes.as_slice();
+    if nodes.is_empty() {
+        return Err(JsonError::new(ERR_NOT_FOUND, 0));
+    }
+    if pointer.is_empty() {
+        return Ok(0);
+    }
+    if pointer[0] != b'/' {
+        return Err(JsonError::new(ERR_INVALID_POINTER, 0));
+    }
+    let plen = pointer.len();
+    let mut p: usize = 0;
+    let mut cur_idx: usize = 0;
+    while p < plen {
+        if pointer[p] != b'/' {
+            return Err(JsonError::new(ERR_INVALID_POINTER, p));
+        }
+        p += 1;
+        let tok_start = p;
+        let mut has_tilde = false;
+        while p < plen && pointer[p] != b'/' {
+            if pointer[p] == b'~' {
+                has_tilde = true;
+            }
+            p += 1;
+        }
+        let raw_tok = &pointer[tok_start..p];
+        if has_tilde {
+            let unesc = unescape_pointer_token(raw_tok, tok_start)?;
+            cur_idx = step_container(input, nodes, cur_idx, unesc.as_slice(), tok_start)?;
+        } else {
+            cur_idx = step_container(input, nodes, cur_idx, raw_tok, tok_start)?;
+        }
+    }
+    Ok(cur_idx)
+}
+
+/// Queries `tape` using either an RFC 6901 JSON Pointer (when `path` is empty or starts with `/`)
+/// or a dotted/bracketed path (e.g. `"statuses[0].user.name"`).
+#[total]
+pub fn query_path(input: &[u8], tape: &Tape, path: &[u8]) -> Result<usize, JsonError> {
+    if path.is_empty() || path[0] == b'/' {
+        return query_pointer(input, tape, path);
+    }
+    let nodes = tape.nodes.as_slice();
+    if nodes.is_empty() {
+        return Err(JsonError::new(ERR_NOT_FOUND, 0));
+    }
+    let plen = path.len();
+    let mut p: usize = 0;
+    let mut cur_idx: usize = 0;
+    while p < plen {
+        let b = path[p];
+        if b == b'.' {
+            if p == 0 {
+                return Err(JsonError::new(ERR_INVALID_POINTER, p));
+            }
+            p += 1;
+            if p >= plen || path[p] == b'.' || path[p] == b'[' {
+                return Err(JsonError::new(ERR_INVALID_POINTER, p));
+            }
+            let key_start = p;
+            while p < plen && path[p] != b'.' && path[p] != b'[' {
+                p += 1;
+            }
+            cur_idx = step_object(input, nodes, cur_idx, &path[key_start..p], key_start)?;
+        } else if b == b'[' {
+            p += 1;
+            let idx_start = p;
+            while p < plen && path[p] != b']' {
+                p += 1;
+            }
+            if p >= plen {
+                return Err(JsonError::new(ERR_INVALID_POINTER, idx_start));
+            }
+            let idx_tok = &path[idx_start..p];
+            p += 1;
+            let elem_idx = match parse_array_index(idx_tok) {
+                Some(i) => i,
+                None => return Err(JsonError::new(ERR_INVALID_POINTER, idx_start)),
+            };
+            cur_idx = step_array(nodes, cur_idx, elem_idx, idx_start)?;
+        } else if p == 0 {
+            let key_start = p;
+            while p < plen && path[p] != b'.' && path[p] != b'[' {
+                p += 1;
+            }
+            cur_idx = step_object(input, nodes, cur_idx, &path[key_start..p], key_start)?;
+        } else {
+            return Err(JsonError::new(ERR_INVALID_POINTER, p));
+        }
+    }
+    Ok(cur_idx)
+}

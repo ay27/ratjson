@@ -1,0 +1,279 @@
+//! Unit tests for RFC 8259 validation, parsing, UTF-8/surrogates, SWAR, queries, and formatting.
+
+use crate::types::{
+    DEFAULT_MAX_DEPTH, ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_INVALID_ESCAPE, ERR_INVALID_LITERAL,
+    ERR_INVALID_NUMBER, ERR_INVALID_POINTER, ERR_INVALID_SURROGATE, ERR_INVALID_UTF8,
+    ERR_NODE_LIMIT, ERR_NOT_FOUND, ERR_TRAILING_DATA, ERR_UNEXPECTED_BYTE, ERR_UNEXPECTED_EOF,
+    FLAG_HAS_ESCAPE, FLAG_IS_FLOAT, ParseLimits, TAG_FALSE, TAG_NULL, TAG_NUMBER,
+    TAG_OBJECT_END, TAG_OBJECT_START, TAG_STRING, TAG_TRUE, Tape,
+};
+use crate::{
+    error_message, format_compact, format_node_compact, format_pretty, parse, parse_with_limits,
+    query_path, query_pointer, tape_stats, unescape_string, validate, validate_with_limits,
+};
+
+fn eq_slice(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn assert_err_code(res: Result<(), crate::JsonError>, expected: u32) {
+    match res {
+        Ok(()) => panic!(),
+        Err(e) => assert!(e.code == expected),
+    }
+}
+
+fn must_parse(input: &[u8]) -> Tape {
+    match parse(input) {
+        Ok(t) => t,
+        Err(_) => panic!(),
+    }
+}
+
+#[test]
+fn scalars_and_basic_tape_layout() {
+    let t_null = must_parse(b"null");
+    assert!(t_null.nodes.len() == 1);
+    assert!(t_null.nodes[0].tag == TAG_NULL);
+    assert!(t_null.max_depth == 0);
+
+    let t_true = must_parse(b" \t\r\n true \r\n ");
+    assert!(t_true.nodes.len() == 1);
+    assert!(t_true.nodes[0].tag == TAG_TRUE);
+
+    let t_false = must_parse(b"false");
+    assert!(t_false.nodes.len() == 1);
+    assert!(t_false.nodes[0].tag == TAG_FALSE);
+
+    let t_int = must_parse(b"-42");
+    assert!(t_int.nodes.len() == 1);
+    assert!(t_int.nodes[0].tag == TAG_NUMBER);
+    assert!(t_int.nodes[0].flags == 0);
+    assert!(t_int.nodes[0].start == 0 && t_int.nodes[0].end == 3);
+
+    let t_flt = must_parse(b"1.25e-3");
+    assert!(t_flt.nodes.len() == 1);
+    assert!(t_flt.nodes[0].tag == TAG_NUMBER);
+    assert!(t_flt.nodes[0].flags == FLAG_IS_FLOAT);
+
+    let t_str = must_parse(b"\"hello world\\n\"");
+    assert!(t_str.nodes.len() == 1);
+    assert!(t_str.nodes[0].tag == TAG_STRING);
+    assert!(t_str.nodes[0].flags == FLAG_HAS_ESCAPE);
+    assert!(t_str.nodes[0].start == 1 && t_str.nodes[0].end == 14);
+}
+
+#[test]
+fn swar_whitespace_and_long_plain_strings() {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 40 {
+        buf.push(b' ');
+        buf.push(b'\t');
+        buf.push(b'\n');
+        buf.push(b'\r');
+        i += 1;
+    }
+    buf.push(b'"');
+    let str_start = buf.len();
+    let mut j: usize = 0;
+    while j < 100 {
+        buf.push(b'a');
+        j += 1;
+    }
+    buf.push(0x7F); // DEL is valid unescaped in RFC 8259
+    let str_end = buf.len();
+    buf.push(b'"');
+    let mut k: usize = 0;
+    while k < 33 {
+        buf.push(b' ');
+        k += 1;
+    }
+    assert!(validate(buf.as_slice()).is_ok());
+    let tape = must_parse(buf.as_slice());
+    assert!(tape.nodes.len() == 1);
+    assert!(tape.nodes[0].tag == TAG_STRING);
+    assert!(tape.nodes[0].flags == 0);
+    assert!(tape.nodes[0].start == str_start && tape.nodes[0].end == str_end);
+}
+
+#[test]
+fn strict_number_and_syntax_rejections() {
+    assert_err_code(validate(b""), ERR_UNEXPECTED_EOF);
+    assert_err_code(validate(b"   \t\r\n "), ERR_UNEXPECTED_EOF);
+    assert_err_code(validate(b"01"), ERR_INVALID_NUMBER);
+    assert_err_code(validate(b"-01"), ERR_INVALID_NUMBER);
+    assert_err_code(validate(b"+1"), ERR_UNEXPECTED_BYTE);
+    assert_err_code(validate(b".5"), ERR_UNEXPECTED_BYTE);
+    assert_err_code(validate(b"-.5"), ERR_INVALID_NUMBER);
+    assert_err_code(validate(b"1."), ERR_INVALID_NUMBER);
+    assert_err_code(validate(b"1e"), ERR_INVALID_NUMBER);
+    assert_err_code(validate(b"1e+"), ERR_INVALID_NUMBER);
+    assert_err_code(validate(b"1E-"), ERR_INVALID_NUMBER);
+    assert_err_code(validate(b"-"), ERR_INVALID_NUMBER);
+    assert_err_code(validate(b"NaN"), ERR_UNEXPECTED_BYTE);
+    assert_err_code(validate(b"Infinity"), ERR_UNEXPECTED_BYTE);
+    assert_err_code(validate(b"tru"), ERR_UNEXPECTED_EOF);
+    assert_err_code(validate(b"trux"), ERR_INVALID_LITERAL);
+    assert_err_code(validate(b"1 2"), ERR_TRAILING_DATA);
+    assert_err_code(validate(b"[1,]"), ERR_UNEXPECTED_BYTE);
+    assert_err_code(validate(b"{\"a\":1,}"), ERR_UNEXPECTED_BYTE);
+    assert_err_code(validate(b"\xEF\xBB\xBF{}"), ERR_UNEXPECTED_BYTE);
+    assert_err_code(validate(b"\x0B1"), ERR_UNEXPECTED_BYTE);
+    assert_err_code(validate(b"\"a\nb\""), ERR_CONTROL_CHAR);
+    assert_err_code(validate(b"\"a\x1fb\""), ERR_CONTROL_CHAR);
+    assert_err_code(validate(b"\"\\x\""), ERR_INVALID_ESCAPE);
+    assert_err_code(validate(b"\"\\uD800\""), ERR_INVALID_SURROGATE);
+    assert_err_code(validate(b"\"\\uDC00\""), ERR_INVALID_SURROGATE);
+    assert_err_code(validate(b"\"\\uD800\\u0041\""), ERR_INVALID_SURROGATE);
+    // Overlong 2-byte UTF-8 (0xC0 0xAF)
+    assert_err_code(validate(b"\"\xC0\xAF\""), ERR_INVALID_UTF8);
+    // UTF-8 encoded surrogate U+D800 (0xED 0xA0 0x80)
+    assert_err_code(validate(b"\"\xED\xA0\x80\""), ERR_INVALID_UTF8);
+    // Above U+10FFFF (0xF4 0x90 0x80 0x80)
+    assert_err_code(validate(b"\"\xF4\x90\x80\x80\""), ERR_INVALID_UTF8);
+}
+
+#[test]
+fn valid_numbers_escapes_and_utf8() {
+    assert!(validate(b"0").is_ok());
+    assert!(validate(b"-0").is_ok());
+    assert!(validate(b"0.0").is_ok());
+    assert!(validate(b"0e0").is_ok());
+    assert!(validate(b"1234567890123456789012345678901234567890").is_ok());
+    assert!(validate(b"1e100000").is_ok());
+    assert!(validate(b"\"\\u0000\\b\\f\\n\\r\\t\\\"\\\\\\/\"").is_ok());
+    assert!(validate(b"\"\\uD83D\\uDE00\"").is_ok());
+    assert!(validate(b"{\"a\":1,\"a\":2}").is_ok()); // duplicate keys allowed
+
+    let raw = b"hi \\\" \\\\ \\/ \\b\\f\\n\\r\\t \\u0041 \\uD83D\\uDE00";
+    let unesc = match unescape_string(raw) {
+        Ok(v) => v,
+        Err(_) => panic!(),
+    };
+    let expected: &[u8] = b"hi \" \\ / \x08\x0c\n\r\t A \xF0\x9F\x98\x80";
+    assert!(eq_slice(unesc.as_slice(), expected));
+
+    match unescape_string(b"\\uD800") {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_INVALID_SURROGATE),
+    }
+}
+
+#[test]
+fn depth_and_node_limits() {
+    let mut deep500: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 500 {
+        deep500.push(b'[');
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 500 {
+        deep500.push(b']');
+        j += 1;
+    }
+    assert!(validate(deep500.as_slice()).is_ok());
+    let t500 = must_parse(deep500.as_slice());
+    assert!(t500.max_depth == 500);
+    assert!(t500.nodes.len() == 1000);
+
+    let mut too_deep: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    while k < DEFAULT_MAX_DEPTH + 1 {
+        too_deep.push(b'[');
+        k += 1;
+    }
+    assert_err_code(validate(too_deep.as_slice()), ERR_DEPTH_LIMIT);
+    match parse(too_deep.as_slice()) {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_DEPTH_LIMIT),
+    }
+
+    let tight = ParseLimits {
+        max_depth: 10,
+        max_nodes: 3,
+    };
+    assert_err_code(validate_with_limits(b"[1,2,3]", tight), ERR_NODE_LIMIT);
+    match parse_with_limits(b"[1,2,3]", tight) {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_NODE_LIMIT),
+    }
+}
+
+#[test]
+fn container_links_query_format_and_stats() {
+    let src = b"{\"statuses\":[{\"user\":{\"name\":\"alice\"},\"a/b\":1,\"c~d\":2}],\"flag\":true,\"x\":null}";
+    let tape = must_parse(src);
+    assert!(!tape.nodes.is_empty());
+    assert!(tape.nodes[0].tag == TAG_OBJECT_START);
+    assert!(tape.nodes[0].count == 3);
+    let root_end = tape.nodes[0].extra;
+    assert!(root_end < tape.nodes.len());
+    assert!(tape.nodes[root_end].tag == TAG_OBJECT_END);
+    assert!(tape.nodes[root_end].extra == 0);
+
+    let idx_root = match query_pointer(src, &tape, b"") {
+        Ok(i) => i,
+        Err(_) => panic!(),
+    };
+    assert!(idx_root == 0);
+
+    let idx_name = match query_pointer(src, &tape, b"/statuses/0/user/name") {
+        Ok(i) => i,
+        Err(_) => panic!(),
+    };
+    assert!(eq_slice(format_node_compact(src, &tape, idx_name).as_slice(), b"\"alice\""));
+
+    let idx_slash = match query_pointer(src, &tape, b"/statuses/0/a~1b") {
+        Ok(i) => i,
+        Err(_) => panic!(),
+    };
+    assert!(eq_slice(format_node_compact(src, &tape, idx_slash).as_slice(), b"1"));
+
+    let idx_tilde = match query_pointer(src, &tape, b"/statuses/0/c~0d") {
+        Ok(i) => i,
+        Err(_) => panic!(),
+    };
+    assert!(eq_slice(format_node_compact(src, &tape, idx_tilde).as_slice(), b"2"));
+
+    let idx_path = match query_path(src, &tape, b"statuses[0].user.name") {
+        Ok(i) => i,
+        Err(_) => panic!(),
+    };
+    assert!(idx_path == idx_name);
+
+    match query_pointer(src, &tape, b"missing_slash") {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_INVALID_POINTER),
+    }
+    match query_pointer(src, &tape, b"/statuses/0/nope") {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_NOT_FOUND),
+    }
+
+    assert!(eq_slice(format_compact(src, &tape).as_slice(), src));
+    let pretty = format_pretty(b"{\"a\":[1,2],\"b\":{}}", &must_parse(b"{\"a\":[1,2],\"b\":{}}"), 2);
+    assert!(eq_slice(pretty.as_slice(), b"{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {}\n}"));
+
+    let st = tape_stats(&tape);
+    assert!(st.object_count == 3);
+    assert!(st.array_count == 1);
+    assert!(st.string_count == 1);
+    assert!(st.number_count == 2);
+    assert!(st.bool_count == 1);
+    assert!(st.null_count == 1);
+    assert!(st.max_depth == 4);
+
+    assert!(error_message(ERR_INVALID_UTF8).len() > 0);
+}

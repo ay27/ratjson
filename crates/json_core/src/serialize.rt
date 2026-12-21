@@ -1,0 +1,201 @@
+//! Iterative compact and pretty JSON serialization and tape statistics.
+
+use crate::types::{
+    TAG_ARRAY_END, TAG_ARRAY_START, TAG_FALSE, TAG_KEY, TAG_NULL, TAG_NUMBER, TAG_OBJECT_END,
+    TAG_OBJECT_START, TAG_STRING, TAG_TRUE, Tape, TapeStats,
+};
+
+const MAX_INDENT_SPACES: usize = 4096;
+
+#[derive(Clone, Copy, Drop)]
+struct FmtFrame {
+    emitted: usize,
+    expecting_value: bool,
+}
+
+#[total]
+fn push_indent(out: &mut Vec<u8>, depth: usize, indent: usize) {
+    let raw = depth.saturating_mul(indent);
+    let spaces = if raw > MAX_INDENT_SPACES {
+        MAX_INDENT_SPACES
+    } else {
+        raw
+    };
+    let mut i: usize = 0;
+    while i < spaces {
+        out.push(b' ');
+        i += 1;
+    }
+}
+
+#[total]
+fn format_node_into(input: &[u8], tape: &Tape, root_idx: usize, indent: usize, out: &mut Vec<u8>) {
+    let nodes = tape.nodes.as_slice();
+    let nlen = nodes.len();
+    if root_idx >= nlen {
+        return;
+    }
+    let root = nodes[root_idx];
+    let stop_idx = if (root.tag == TAG_ARRAY_START || root.tag == TAG_OBJECT_START)
+        && root.extra >= root_idx
+        && root.extra < nlen
+    {
+        root.extra + 1
+    } else {
+        root_idx + 1
+    };
+
+    let mut stack: Vec<FmtFrame> = Vec::new();
+    let mut idx = root_idx;
+    while idx < stop_idx {
+        let node = nodes[idx];
+        let tag = node.tag;
+        if tag == TAG_ARRAY_END || tag == TAG_OBJECT_END {
+            let emitted = match stack.pop() {
+                Some(f) => f.emitted,
+                None => 0,
+            };
+            if indent > 0 && emitted > 0 {
+                out.push(b'\n');
+                push_indent(out, stack.len(), indent);
+            }
+            if tag == TAG_ARRAY_END {
+                out.push(b']');
+            } else {
+                out.push(b'}');
+            }
+            idx += 1;
+        } else {
+            let slen = stack.len();
+            if slen > 0 {
+                let top_idx = slen - 1;
+                let mut top = stack[top_idx];
+                if top.expecting_value {
+                    out.push(b':');
+                    if indent > 0 {
+                        out.push(b' ');
+                    }
+                    top.expecting_value = false;
+                } else {
+                    if top.emitted > 0 {
+                        out.push(b',');
+                    }
+                    if indent > 0 {
+                        out.push(b'\n');
+                        push_indent(out, slen, indent);
+                    }
+                    top.emitted = top.emitted.saturating_add(1);
+                    if tag == TAG_KEY {
+                        top.expecting_value = true;
+                    }
+                }
+                stack[top_idx] = top;
+            }
+
+            if tag == TAG_NULL {
+                out.extend_from_slice(b"null");
+            } else if tag == TAG_FALSE {
+                out.extend_from_slice(b"false");
+            } else if tag == TAG_TRUE {
+                out.extend_from_slice(b"true");
+            } else if tag == TAG_NUMBER {
+                if node.start <= node.end && node.end <= input.len() {
+                    out.extend_from_slice(&input[node.start..node.end]);
+                }
+            } else if tag == TAG_STRING || tag == TAG_KEY {
+                out.push(b'"');
+                if node.start <= node.end && node.end <= input.len() {
+                    out.extend_from_slice(&input[node.start..node.end]);
+                }
+                out.push(b'"');
+            } else if tag == TAG_ARRAY_START {
+                out.push(b'[');
+                stack.push(FmtFrame {
+                    emitted: 0,
+                    expecting_value: false,
+                });
+            } else if tag == TAG_OBJECT_START {
+                out.push(b'{');
+                stack.push(FmtFrame {
+                    emitted: 0,
+                    expecting_value: false,
+                });
+            }
+            idx += 1;
+        }
+    }
+}
+
+/// Formats the subtree rooted at `idx` as compact JSON. Returns an empty `Vec` if `idx` is out of bounds.
+#[total]
+pub fn format_node_compact(input: &[u8], tape: &Tape, idx: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    format_node_into(input, tape, idx, 0, &mut out);
+    out
+}
+
+/// Formats the subtree rooted at `idx` with `indent` spaces per nesting level (`0` = compact).
+#[total]
+pub fn format_node_pretty(input: &[u8], tape: &Tape, idx: usize, indent: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    format_node_into(input, tape, idx, indent, &mut out);
+    out
+}
+
+/// Formats the root value of `tape` as compact JSON.
+#[total]
+pub fn format_compact(input: &[u8], tape: &Tape) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(input.len());
+    format_node_into(input, tape, 0, 0, &mut out);
+    out
+}
+
+/// Formats the root value of `tape` with `indent` spaces per nesting level (`0` = compact).
+#[total]
+pub fn format_pretty(input: &[u8], tape: &Tape, indent: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(input.len());
+    format_node_into(input, tape, 0, indent, &mut out);
+    out
+}
+
+/// Computes node counts and max nesting depth over `tape`.
+/// `string_count` counts value strings (`TAG_STRING`), excluding object keys (`TAG_KEY`).
+#[total]
+pub fn tape_stats(tape: &Tape) -> TapeStats {
+    let nodes = tape.nodes.as_slice();
+    let nlen = nodes.len();
+    let mut object_count: usize = 0;
+    let mut array_count: usize = 0;
+    let mut string_count: usize = 0;
+    let mut number_count: usize = 0;
+    let mut bool_count: usize = 0;
+    let mut null_count: usize = 0;
+    let mut i: usize = 0;
+    while i < nlen {
+        let tag = nodes[i].tag;
+        if tag == TAG_OBJECT_START {
+            object_count = object_count.saturating_add(1);
+        } else if tag == TAG_ARRAY_START {
+            array_count = array_count.saturating_add(1);
+        } else if tag == TAG_STRING {
+            string_count = string_count.saturating_add(1);
+        } else if tag == TAG_NUMBER {
+            number_count = number_count.saturating_add(1);
+        } else if tag == TAG_TRUE || tag == TAG_FALSE {
+            bool_count = bool_count.saturating_add(1);
+        } else if tag == TAG_NULL {
+            null_count = null_count.saturating_add(1);
+        }
+        i += 1;
+    }
+    TapeStats {
+        node_count: nlen,
+        object_count,
+        array_count,
+        string_count,
+        number_count,
+        bool_count,
+        null_count,
+        max_depth: tape.max_depth,
+    }
+}

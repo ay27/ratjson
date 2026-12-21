@@ -1,0 +1,96 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front, at_set_other, at_set_same
+from Rattle.json_core.crate.needs use
+    parser-patch_container-returns-clause-nodes_ok-goal,
+    parser-push_node-returns-clause-ok_post-goal
+from Rattle.json_core.specs use valid_node, valid_nodes, valid_tape
+from Rattle.json_core.types use types-TapeNode
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-none, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub valid_node-mono :
+  (ilen c1 c2 : ℕ) (n : types-TapeNode) →
+  c1 ≤ c2 → valid_node ilen c1 n → valid_node ilen c2 n
+valid_node-mono ilen c1 c2 n hc h = (omega, omega, omega)
+
+pub valid_nodes-push :
+  (ilen : ℕ) (nodes : List types-TapeNode) (node : types-TapeNode) →
+  valid_nodes ilen nodes →
+  node.start ≤ node.end →
+  node.end ≤ ilen →
+  node.extra ≤ length nodes →
+  valid_nodes ilen (nodes ++ [ node ])
+valid_nodes-push ilen nodes node hn hs he hx i x hget =
+  let hlen : length (nodes ++ [ node ]) ≡ length nodes + 1 = grind (lengths) in
+  let cases : (i < length nodes) ⊎ (i ≡ length nodes) ⊎ (length nodes < i) = omega in
+  elim cases [
+    inl lt ↦
+      let old_eq : get_elem? nodes i ≡ Some x = sym (at_front nodes [ node ] i lt) ∙ hget in
+      valid_node-mono ilen (length nodes) (length (nodes ++ [ node ])) x omega (hn i x old_eq)
+    | inr rest ↦ elim rest [
+        inl eq ↦
+          let x_eq : Some node ≡ Some x = sym (at_back nodes [ node ] i 0 omega) ∙ hget in
+          grind (x_eq, hlen, hs, he, hx)
+        | inr gt ↦ grind (gt, hlen, hget, get_elem?-eq-none)
+      ]
+  ]
+
+pub valid_nodes-set :
+  (ilen : ℕ) (nodes : List types-TapeNode) (idx : ℕ) (node : types-TapeNode) →
+  idx < length nodes →
+  valid_nodes ilen nodes →
+  valid_node ilen (length nodes) node →
+  valid_nodes ilen (set nodes idx node)
+valid_nodes-set ilen nodes idx node hidx hn hnode i x hget =
+  let hlen : length (set nodes idx node) ≡ length nodes = grind (lengths) in
+  let cases : (i ≡ idx) ⊎ (i ≢ idx) = grind in
+  elim cases [
+    inl eq ↦
+      let x_eq : node ≡ x = grind (eq, hidx, hget, at_set_same) in
+      grind (eq, hlen, x_eq, hnode)
+    | inr neq ↦
+      let old_eq : get_elem? nodes i ≡ Some x = sym (at_set_other nodes idx i node neq) ∙ hget in
+      grind (hlen, hn i x old_eq)
+  ]
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc, valid_node-mono, valid_nodes-push, valid_nodes-set)
+
+pub parser-push_node-returns-clause-ok_post {𝓁} : parser-push_node-returns-clause-ok_post-goal {𝓁}
+parser-push_node-returns-clause-ok_post known idx heq =
+  let hlen : length (known.args.nodes.old ++ [ known.args.node ]) ≡ length known.args.nodes.old + 1 = grind (lengths) in
+  let hvalid : valid_nodes known.args.input_len (known.args.nodes.old ++ [ known.args.node ]) =
+    valid_nodes-push known.args.input_len known.args.nodes.old known.args.node
+      known.requires.nodes_ok
+      known.requires.node_ok.0
+      known.requires.node_ok.1
+      known.requires.node_ok.2 in
+  ( grind (heq, known.len-idx.ensures.value)
+  , grind (known.push.ensures.value, hlen)
+  , grind (known.push.ensures.value, hvalid)
+  )
+
+pub parser-patch_container-returns-clause-nodes_ok {𝓁} : parser-patch_container-returns-clause-nodes_ok-goal {𝓁}
+parser-patch_container-returns-clause-nodes_ok known =
+  let hnew : valid_node known.args.input_len (length known.args.nodes.old)
+    (record { tag = known.element-value.value.tag; flags = known.element-value.value.flags; pad = 0; count = known.args.count; start = known.if-start-close_end.new_start; end = known.args.close_end; extra = known.args.end_idx }) =
+    elim known.if-start-close_end.branch [
+      inl way ↦ (grind (way.new_start-is, way.if-start-close_end.is), known.requires.close_ok, known.requires.end_ok)
+      | inr way ↦ (grind (way.new_start-is), known.requires.close_ok, known.requires.end_ok)
+    ] in
+  let hset : valid_nodes known.args.input_len (set known.args.nodes.old known.args.start_idx
+    (record { tag = known.element-value.value.tag; flags = known.element-value.value.flags; pad = 0; count = known.args.count; start = known.if-start-close_end.new_start; end = known.args.close_end; extra = known.args.end_idx })) =
+    valid_nodes-set known.args.input_len known.args.nodes.old known.args.start_idx
+      (record { tag = known.element-value.value.tag; flags = known.element-value.value.flags; pad = 0; count = known.args.count; start = known.if-start-close_end.new_start; end = known.args.close_end; extra = known.args.end_idx })
+      known.requires.start_ok
+      known.requires.nodes_ok
+      hnew in
+  grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, hset)

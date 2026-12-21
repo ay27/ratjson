@@ -1,0 +1,175 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.json_core.specs use valid_nodes
+from Rattle.json_core.crate.given use
+    parser-match_false-given,
+    parser-match_null-given,
+    parser-match_true-given,
+    parser-parse_with_limits-given,
+    parser-scan_number-given,
+    parser-scan_string-given,
+    parser-validate_with_limits-given,
+    query-eq_bytes-given,
+    query-parse_array_index-given,
+    query-query_path-given,
+    query-query_pointer-given,
+    query-step_array-given,
+    query-step_object-given,
+    query-unescape_pointer_token-given,
+    serialize-format_node_into-given,
+    serialize-push_indent-given,
+    serialize-tape_stats-given,
+    swar-skip_plain_string-given,
+    swar-skip_plain_unescape-given,
+    swar-skip_ws-given,
+    utf8-unescape_string-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub swar-skip_ws {𝓁} : swar-skip_ws-given {𝓁, _}
+swar-skip_ws = record {
+  loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-len-measure = λ now. now.len - now.pos;
+  loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-pos-measure = λ now. now.len - now.pos;
+}
+
+abbrev pub swar-skip_plain_string {𝓁} : swar-skip_plain_string-given {𝓁, _}
+swar-skip_plain_string = record {
+  loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-len-measure = λ now. now.len - now.pos;
+  loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-pos-measure = λ now. now.len - now.pos;
+}
+
+abbrev pub swar-skip_plain_unescape {𝓁} : swar-skip_plain_unescape-given {𝓁, _}
+swar-skip_plain_unescape = record {
+  loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-len-measure = λ now. now.len - now.pos;
+  loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-pos-measure = λ now. now.len - now.pos;
+}
+
+abbrev pub utf8-unescape_string {𝓁} : utf8-unescape_string-given {𝓁, _}
+utf8-unescape_string = record {
+  loop-pos = λ now. now.pos ≤ now.len;
+  loop-pos-measure = λ now. now.len - now.pos;
+}
+
+abbrev pub parser-match_true {𝓁} : parser-match_true-given {𝓁, _}
+parser-match_true = record {
+  loop-i = λ now. now.i ≤ now.rem;
+  loop-i-measure = λ now. now.rem - now.i;
+}
+
+abbrev pub parser-match_false {𝓁} : parser-match_false-given {𝓁, _}
+parser-match_false = record {
+  loop-i = λ now. now.i ≤ now.rem;
+  loop-i-measure = λ now. now.rem - now.i;
+}
+
+abbrev pub parser-match_null {𝓁} : parser-match_null-given {𝓁, _}
+parser-match_null = record {
+  loop-i = λ now. now.i ≤ now.rem;
+  loop-i-measure = λ now. now.rem - now.i;
+}
+
+abbrev pub parser-scan_string {𝓁} : parser-scan_string-given {𝓁, _}
+parser-scan_string = record {
+  loop-cur = λ now. (now.inner_start ≤ now.cur) × (now.cur ≤ now.len);
+  loop-cur-measure = λ now. now.len - now.cur;
+}
+
+abbrev pub parser-scan_number {𝓁} : parser-scan_number-given {𝓁, _}
+parser-scan_number = record {
+  loop-cur = λ now. (now.pos < now.cur) × (now.cur ≤ now.len);
+  loop-cur-measure = λ now. now.len - now.cur;
+  loop-cur-then-input-eq46 = λ now. (now.pos < now.cur) × (now.cur ≤ now.len);
+  loop-cur-then-input-eq46-measure = λ now. now.len - now.cur;
+  loop-cur-then-input-eq69 = λ now. (now.pos < now.cur) × (now.cur ≤ now.len);
+  loop-cur-then-input-eq69-measure = λ now. now.len - now.cur;
+}
+
+abbrev pub parser-validate_with_limits {𝓁} : parser-validate_with_limits-given {𝓁, _}
+parser-validate_with_limits = record {
+  loop-pos = λ now. now.pos ≤ now.len;
+  loop-pos-measure = λ now. now.len - now.pos;
+}
+
+abbrev pub parser-parse_with_limits {𝓁} : parser-parse_with_limits-given {𝓁, _}
+parser-parse_with_limits = record {
+  loop-pos = λ now. (now.pos ≤ now.len) × valid_nodes now.len now.nodes;
+  loop-pos-measure = λ now. now.len - now.pos;
+}
+
+abbrev pub query-eq_bytes {𝓁} : query-eq_bytes-given {𝓁, _}
+query-eq_bytes = record {
+  loop-i = λ now. now.i ≤ length now.a.now;
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub query-parse_array_index {𝓁} : query-parse_array_index-given {𝓁, _}
+query-parse_array_index = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub query-step_object {𝓁} : query-step_object-given {𝓁, _}
+query-step_object = record {
+  loop-child = λ now. now.end_idx ≤ now.nlen;
+  loop-child-measure = λ now. now.end_idx - now.child;
+}
+
+abbrev pub query-step_array {𝓁} : query-step_array-given {𝓁, _}
+query-step_array = record {
+  loop-child = λ now. (now.end_idx ≤ now.nlen) × (now.elem_i ≤ now.child);
+  loop-child-measure = λ now. now.end_idx - now.child;
+}
+
+abbrev pub query-unescape_pointer_token {𝓁} : query-unescape_pointer_token-given {𝓁, _}
+query-unescape_pointer_token = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub query-query_pointer {𝓁} : query-query_pointer-given {𝓁, _}
+query-query_pointer = record {
+  loop-p = λ now. now.p ≤ now.plen;
+  loop-p-measure = λ now. now.plen - now.p;
+  loop-p-2 = λ now. (now.tok_start ≤ now.p) × (now.p ≤ now.plen);
+  loop-p-2-measure = λ now. now.plen - now.p;
+}
+
+abbrev pub query-query_path {𝓁} : query-query_path-given {𝓁, _}
+query-query_path = record {
+  loop-p = λ now. now.p ≤ now.plen;
+  loop-p-measure = λ now. now.plen - now.p;
+  loop-p-then-b-eq46 = λ now. (now.key_start ≤ now.p) × (now.p ≤ now.plen);
+  loop-p-then-b-eq46-measure = λ now. now.plen - now.p;
+  loop-p-then-b-eq91 = λ now. (now.idx_start ≤ now.p) × (now.p ≤ now.plen);
+  loop-p-then-b-eq91-measure = λ now. now.plen - now.p;
+  loop-p-then-p-eq0 = λ now. (now.key_start ≤ now.p) × (now.p ≤ now.plen);
+  loop-p-then-p-eq0-measure = λ now. now.plen - now.p;
+}
+
+abbrev pub serialize-push_indent {𝓁} : serialize-push_indent-given {𝓁, _}
+serialize-push_indent = record {
+  loop-i = λ now. now.i ≤ now.spaces;
+  loop-i-measure = λ now. now.spaces - now.i;
+}
+
+abbrev pub serialize-format_node_into {𝓁} : serialize-format_node_into-given {𝓁, _}
+serialize-format_node_into = record {
+  loop-idx = λ now. (now.idx ≤ now.stop_idx) × (now.stop_idx ≤ length now.nodes.now);
+  loop-idx-measure = λ now. now.stop_idx - now.idx;
+}
+
+abbrev pub serialize-tape_stats {𝓁} : serialize-tape_stats-given {𝓁, _}
+serialize-tape_stats = record {
+  loop-i = λ now. now.i ≤ now.nlen;
+  loop-i-measure = λ now. now.nlen - now.i;
+}

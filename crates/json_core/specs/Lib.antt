@@ -1,0 +1,20 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.json_core.types use types-Tape, types-TapeNode
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?
+
+abbrev pub valid_node : ℕ → ℕ → types-TapeNode → Type 0
+valid_node input_len node_count n =
+  (n.start ≤ n.end)
+  × (n.end ≤ input_len)
+  × (n.extra < node_count)
+
+abbrev pub valid_nodes : ℕ → List types-TapeNode → Type 0
+valid_nodes input_len nodes =
+  (i : ℕ) → (n : types-TapeNode) → get_elem? nodes i ≡ Some n → valid_node input_len (length nodes) n
+
+abbrev pub valid_tape : ℕ → types-Tape → Type 0
+valid_tape input_len tape = valid_nodes input_len tape.nodes

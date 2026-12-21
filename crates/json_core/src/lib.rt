@@ -1,0 +1,40 @@
+//! Pure Rattle, AnTT-proved RFC 8259 JSON validator, tape parser, query engine, and formatter.
+//!
+//! Machine-checked guarantees (AnTT, `proved = True`):
+//! 1. All public functions are `#[total]` on arbitrary byte slices.
+//! 2. `parse` and `parse_with_limits` guarantee `valid_tape (length input) tape` on `Ok`:
+//!    every `TapeNode` satisfies `start <= end <= input.len()` and `extra < nodes.len()`.
+//!
+//! UTF-8 / surrogate policy:
+//! `validate`, `parse`, and `unescape_string` enforce strict RFC 3629 UTF-8 and accept valid
+//! UTF-16 surrogate pairs (`\uD800..=\uDBFF\uDC00..=\uDFFF`), rejecting lone surrogates with
+//! `ERR_INVALID_SURROGATE`.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+mod parser;
+mod query;
+mod serialize;
+mod swar;
+mod types;
+mod utf8;
+
+#[cfg(test)]
+mod tests;
+
+pub use parser::{parse, parse_with_limits, validate, validate_with_limits};
+pub use query::{query_path, query_pointer};
+pub use serialize::{
+    format_compact, format_node_compact, format_node_pretty, format_pretty, tape_stats,
+};
+pub use types::{
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_INVALID_ESCAPE,
+    ERR_INVALID_LITERAL, ERR_INVALID_NUMBER, ERR_INVALID_POINTER, ERR_INVALID_SURROGATE,
+    ERR_INVALID_UTF8, ERR_NODE_LIMIT, ERR_NOT_FOUND, ERR_NULL_POINTER, ERR_OK, ERR_TRAILING_DATA,
+    ERR_UNEXPECTED_BYTE, ERR_UNEXPECTED_EOF, FLAG_HAS_ESCAPE, FLAG_IS_FLOAT, JsonError,
+    ParseLimits, TAG_ARRAY_END, TAG_ARRAY_START, TAG_FALSE, TAG_KEY, TAG_NULL, TAG_NUMBER,
+    TAG_OBJECT_END, TAG_OBJECT_START, TAG_STRING, TAG_TRUE, Tape, TapeNode, TapeStats,
+    error_message,
+};
+pub use utf8::unescape_string;
