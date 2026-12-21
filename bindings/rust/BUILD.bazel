@@ -1,0 +1,26 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+rust_library(
+    name = "ratjson",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "ratjson_test",
+    size = "small",
+    srcs = ["tests/integration.rs"],
+    data = ["//crates/json_ffi:libratjson.so"],
+    edition = "2024",
+    env = {"RATJSON_LIB": "$(rootpath //crates/json_ffi:libratjson.so)"},
+    deps = [":ratjson"],
+)
+
+rust_binary(
+    name = "ratjson_bench",
+    srcs = ["examples/bench.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":ratjson"],
+)

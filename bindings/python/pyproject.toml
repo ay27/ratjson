@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ratjson"
+version = "0.1.0"
+description = "Zero-dependency ctypes bindings for libratjson.so"
+readme = "c_ext/README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+dev = []
+
+[tool.setuptools.packages.find]
+include = ["ratjson*"]
+exclude = ["tests*", "c_ext*"]

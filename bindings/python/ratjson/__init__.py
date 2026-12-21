@@ -1,0 +1,627 @@
+"""Pure-stdlib ctypes bindings for libratjson.so (zero third-party deps)."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import struct
+import sys
+from pathlib import Path
+from typing import Any, Iterator
+
+__all__ = [
+    "VERSION",
+    "TAG_NULL",
+    "TAG_FALSE",
+    "TAG_TRUE",
+    "TAG_NUMBER",
+    "TAG_STRING",
+    "TAG_KEY",
+    "TAG_ARRAY_START",
+    "TAG_ARRAY_END",
+    "TAG_OBJECT_START",
+    "TAG_OBJECT_END",
+    "FLAG_HAS_ESCAPE",
+    "FLAG_IS_FLOAT",
+    "ERR_OK",
+    "ERR_UNEXPECTED_EOF",
+    "ERR_UNEXPECTED_BYTE",
+    "ERR_TRAILING_DATA",
+    "ERR_INVALID_UTF8",
+    "ERR_INVALID_ESCAPE",
+    "ERR_INVALID_SURROGATE",
+    "ERR_CONTROL_CHAR",
+    "ERR_INVALID_NUMBER",
+    "ERR_INVALID_LITERAL",
+    "ERR_DEPTH_LIMIT",
+    "ERR_NODE_LIMIT",
+    "ERR_INVALID_POINTER",
+    "ERR_NULL_POINTER",
+    "ERR_NOT_FOUND",
+    "RatJsonError",
+    "RatJsonNode",
+    "Document",
+    "version",
+    "validate",
+    "validate_or_raise",
+    "parse",
+    "unescape",
+    "loads",
+    "fmt",
+]
+
+VERSION = 0x000100
+
+TAG_NULL = 0
+TAG_FALSE = 1
+TAG_TRUE = 2
+TAG_NUMBER = 3
+TAG_STRING = 4
+TAG_KEY = 5
+TAG_ARRAY_START = 6
+TAG_ARRAY_END = 7
+TAG_OBJECT_START = 8
+TAG_OBJECT_END = 9
+
+FLAG_HAS_ESCAPE = 1
+FLAG_IS_FLOAT = 1
+
+ERR_OK = 0
+ERR_UNEXPECTED_EOF = 1
+ERR_UNEXPECTED_BYTE = 2
+ERR_TRAILING_DATA = 3
+ERR_INVALID_UTF8 = 4
+ERR_INVALID_ESCAPE = 5
+ERR_INVALID_SURROGATE = 6
+ERR_CONTROL_CHAR = 7
+ERR_INVALID_NUMBER = 8
+ERR_INVALID_LITERAL = 9
+ERR_DEPTH_LIMIT = 10
+ERR_NODE_LIMIT = 11
+ERR_INVALID_POINTER = 12
+ERR_NULL_POINTER = 13
+ERR_NOT_FOUND = 14
+
+_ERROR_MESSAGES = {
+    ERR_OK: "ok",
+    ERR_UNEXPECTED_EOF: "unexpected end of input",
+    ERR_UNEXPECTED_BYTE: "unexpected byte",
+    ERR_TRAILING_DATA: "trailing data after JSON value",
+    ERR_INVALID_UTF8: "invalid UTF-8 sequence",
+    ERR_INVALID_ESCAPE: "invalid escape sequence",
+    ERR_INVALID_SURROGATE: "invalid UTF-16 surrogate",
+    ERR_CONTROL_CHAR: "unescaped control character in string",
+    ERR_INVALID_NUMBER: "invalid number",
+    ERR_INVALID_LITERAL: "invalid literal",
+    ERR_DEPTH_LIMIT: "nesting depth limit exceeded",
+    ERR_NODE_LIMIT: "node count limit exceeded",
+    ERR_INVALID_POINTER: "invalid JSON pointer",
+    ERR_NULL_POINTER: "null pointer with non-zero length",
+    ERR_NOT_FOUND: "JSON pointer target not found",
+}
+
+_FRAME_ARRAY = 0
+_FRAME_OBJECT = 1
+
+_NODE_STRUCT = struct.Struct("<BBHIQQQ")
+_NODE_SIZE = 32
+
+
+class RatJsonError(ValueError):
+    """Error raised when libratjson reports a parse, validation, or query failure."""
+
+    def __init__(self, code: int, offset: int = 0, message: str | None = None) -> None:
+        self.code = int(code)
+        self.offset = int(offset)
+        detail = message if message is not None else _ERROR_MESSAGES.get(self.code, "unknown error")
+        self.message = detail
+        super().__init__(f"ratjson error {self.code} ({detail}) at byte offset {self.offset}")
+
+
+class RatJsonNode(ctypes.Structure):
+    """C-ABI mirror of Rust/Rattle TapeNode (32 bytes on x86_64-linux)."""
+
+    _fields_ = [
+        ("tag", ctypes.c_uint8),
+        ("flags", ctypes.c_uint8),
+        ("pad", ctypes.c_uint16),
+        ("count", ctypes.c_uint32),
+        ("start", ctypes.c_size_t),
+        ("end", ctypes.c_size_t),
+        ("extra", ctypes.c_size_t),
+    ]
+
+
+_IS_FAST_NODE_ABI = (
+    sys.byteorder == "little"
+    and ctypes.sizeof(ctypes.c_size_t) == 8
+    and ctypes.sizeof(RatJsonNode) == _NODE_SIZE
+)
+
+_LIB_CACHE: dict[str, ctypes.CDLL] = {}
+
+
+def _locate_library(lib_path: str | os.PathLike[str] | None = None) -> str:
+    if lib_path is not None:
+        candidate = Path(lib_path)
+        if not candidate.is_file():
+            raise FileNotFoundError(f"libratjson shared library not found at {candidate}")
+        return str(candidate.resolve())
+
+    searched: list[str] = []
+    env_path = os.environ.get("RATJSON_LIB")
+    if env_path:
+        candidate = Path(env_path)
+        searched.append(str(candidate))
+        if candidate.is_file():
+            return str(candidate.resolve())
+
+    pkg_dir = Path(__file__).resolve().parent
+    pkg_candidate = pkg_dir / "libratjson.so"
+    searched.append(str(pkg_candidate))
+    if pkg_candidate.is_file():
+        return str(pkg_candidate.resolve())
+
+    repo_candidate = pkg_dir.parents[2] / "bazel-bin" / "crates" / "json_ffi" / "libratjson.so"
+    searched.append(str(repo_candidate))
+    if repo_candidate.is_file():
+        return str(repo_candidate.resolve())
+
+    raise FileNotFoundError(
+        "Could not locate libratjson.so; searched: " + ", ".join(searched)
+        + ". Set RATJSON_LIB or pass lib_path explicitly."
+    )
+
+
+def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
+    c_void_p = ctypes.c_void_p
+    c_size_t = ctypes.c_size_t
+    c_uint32 = ctypes.c_uint32
+
+    lib.ratjson_version.argtypes = []
+    lib.ratjson_version.restype = c_uint32
+
+    lib.ratjson_validate.argtypes = [c_void_p, c_size_t, ctypes.POINTER(c_size_t)]
+    lib.ratjson_validate.restype = c_uint32
+
+    lib.ratjson_parse.argtypes = [
+        c_void_p,
+        c_size_t,
+        ctypes.POINTER(c_uint32),
+        ctypes.POINTER(c_size_t),
+    ]
+    lib.ratjson_parse.restype = c_void_p
+
+    lib.ratjson_doc_free.argtypes = [c_void_p]
+    lib.ratjson_doc_free.restype = None
+
+    lib.ratjson_doc_node_count.argtypes = [c_void_p]
+    lib.ratjson_doc_node_count.restype = c_size_t
+
+    lib.ratjson_doc_max_depth.argtypes = [c_void_p]
+    lib.ratjson_doc_max_depth.restype = c_size_t
+
+    lib.ratjson_doc_nodes_ptr.argtypes = [c_void_p]
+    lib.ratjson_doc_nodes_ptr.restype = ctypes.POINTER(RatJsonNode)
+
+    lib.ratjson_query_pointer.argtypes = [
+        c_void_p,
+        c_void_p,
+        c_size_t,
+        c_void_p,
+        c_size_t,
+        ctypes.POINTER(c_size_t),
+    ]
+    lib.ratjson_query_pointer.restype = c_uint32
+
+    lib.ratjson_unescape.argtypes = [c_void_p, c_size_t, ctypes.POINTER(c_void_p)]
+    lib.ratjson_unescape.restype = c_uint32
+
+    lib.ratjson_format.argtypes = [
+        c_void_p,
+        c_void_p,
+        c_size_t,
+        c_size_t,
+        c_uint32,
+        ctypes.POINTER(c_void_p),
+    ]
+    lib.ratjson_format.restype = c_uint32
+
+    lib.ratjson_buf_ptr.argtypes = [c_void_p]
+    lib.ratjson_buf_ptr.restype = c_void_p
+
+    lib.ratjson_buf_len.argtypes = [c_void_p]
+    lib.ratjson_buf_len.restype = c_size_t
+
+    lib.ratjson_buf_free.argtypes = [c_void_p]
+    lib.ratjson_buf_free.restype = None
+
+    return lib
+
+
+def _get_lib(lib_path: str | os.PathLike[str] | None = None) -> ctypes.CDLL:
+    resolved = _locate_library(lib_path)
+    cached = _LIB_CACHE.get(resolved)
+    if cached is not None:
+        return cached
+    loaded = _configure_lib(ctypes.CDLL(resolved))
+    _LIB_CACHE[resolved] = loaded
+    return loaded
+
+
+def _to_bytes(data: bytes | bytearray | str) -> bytes:
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, bytearray):
+        return bytes(data)
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    raise TypeError(f"Expected bytes, bytearray, or str, got {type(data).__name__}")
+
+
+def _buf_arg(data: bytes) -> tuple[bytes | None, int]:
+    length = len(data)
+    if length == 0:
+        return None, 0
+    return data, length
+
+
+def _consume_buf(lib: ctypes.CDLL, buf_ptr: ctypes.c_void_p) -> bytes:
+    handle = buf_ptr.value
+    if not handle:
+        raise RatJsonError(ERR_NULL_POINTER, 0, "null output buffer returned by libratjson")
+    try:
+        out_len = int(lib.ratjson_buf_len(handle))
+        if out_len == 0:
+            return b""
+        out_ptr = lib.ratjson_buf_ptr(handle)
+        if not out_ptr:
+            raise RatJsonError(ERR_NULL_POINTER, 0, "null buffer data pointer returned by libratjson")
+        return ctypes.string_at(out_ptr, out_len)
+    finally:
+        lib.ratjson_buf_free(handle)
+
+
+def _unescape_raw(lib: ctypes.CDLL, raw: bytes) -> bytes:
+    ptr, length = _buf_arg(raw)
+    out_buf = ctypes.c_void_p()
+    err = int(lib.ratjson_unescape(ptr, length, ctypes.byref(out_buf)))
+    if err != ERR_OK:
+        raise RatJsonError(err, 0)
+    return _consume_buf(lib, out_buf)
+
+
+class Document:
+    """Parsed JSON tape backed by libratjson.so and its immutable input bytes."""
+
+    __slots__ = (
+        "_lib",
+        "_doc",
+        "_data",
+        "_node_count",
+        "_max_depth",
+        "_nodes_ptr",
+        "_tape_buf",
+        "_closed",
+    )
+
+    def __init__(self, lib: ctypes.CDLL, doc_handle: int, data: bytes) -> None:
+        self._lib = lib
+        self._doc: int | None = doc_handle
+        # Retain an immutable reference so zero-copy tape spans stay valid.
+        self._data = data
+        self._node_count = int(lib.ratjson_doc_node_count(doc_handle))
+        self._max_depth = int(lib.ratjson_doc_max_depth(doc_handle))
+        self._closed = False
+        if self._node_count > 0:
+            nodes_ptr = lib.ratjson_doc_nodes_ptr(doc_handle)
+            self._nodes_ptr: Any = nodes_ptr
+            if _IS_FAST_NODE_ABI and nodes_ptr:
+                addr = ctypes.cast(nodes_ptr, ctypes.c_void_p).value
+                self._tape_buf: Any = (
+                    (ctypes.c_char * (self._node_count * _NODE_SIZE)).from_address(addr)
+                    if addr
+                    else None
+                )
+            else:
+                self._tape_buf = None
+        else:
+            self._nodes_ptr = None
+            self._tape_buf = None
+
+    @property
+    def node_count(self) -> int:
+        return self._node_count
+
+    @property
+    def max_depth(self) -> int:
+        return self._max_depth
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        """Release the native tape handle. Safe to call multiple times."""
+        doc = getattr(self, "_doc", None)
+        if doc is not None:
+            self._doc = None
+            self._nodes_ptr = None
+            self._tape_buf = None
+            self._closed = True
+            self._lib.ratjson_doc_free(doc)
+
+    def __enter__(self) -> Document:
+        self._require_open()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _require_open(self) -> int:
+        doc = self._doc
+        if doc is None or self._closed:
+            raise ValueError("Document is closed")
+        return doc
+
+    def _read_node(self, idx: int) -> tuple[int, int, int, int, int]:
+        if self._tape_buf is not None:
+            tag, flags, _pad, _count, start, end, extra = _NODE_STRUCT.unpack_from(
+                self._tape_buf, idx * _NODE_SIZE
+            )
+            return tag, flags, start, end, extra
+        node = self._nodes_ptr[idx]
+        return int(node.tag), int(node.flags), int(node.start), int(node.end), int(node.extra)
+
+    def _query_pointer(self, pointer: str | bytes | bytearray) -> int:
+        doc = self._require_open()
+        ptr_bytes = _to_bytes(pointer)
+        data_arg, data_len = _buf_arg(self._data)
+        p_arg, p_len = _buf_arg(ptr_bytes)
+        out_idx = ctypes.c_size_t(0)
+        err = int(
+            self._lib.ratjson_query_pointer(
+                doc, data_arg, data_len, p_arg, p_len, ctypes.byref(out_idx)
+            )
+        )
+        if err != ERR_OK:
+            raise RatJsonError(err, 0)
+        return int(out_idx.value)
+
+    def get(self, pointer: str | bytes | bytearray) -> Any:
+        """Query an RFC 6901 JSON Pointer and materialize only the matched subtree."""
+        idx = self._query_pointer(pointer)
+        return self.to_python(idx)
+
+    def get_raw(self, pointer: str | bytes | bytearray) -> bytes:
+        """Query an RFC 6901 JSON Pointer and return raw JSON bytes for the node."""
+        idx = self._query_pointer(pointer)
+        if idx >= self._node_count:
+            raise IndexError(f"node index {idx} out of range (node_count={self._node_count})")
+        tag, _flags, start, end, _extra = self._read_node(idx)
+        if tag in (TAG_STRING, TAG_KEY):
+            return b'"' + self._data[start:end] + b'"'
+        if tag in (TAG_NULL, TAG_FALSE, TAG_TRUE, TAG_NUMBER):
+            return self._data[start:end]
+        return self.fmt(idx, indent=0)
+
+    def fmt(self, node_idx: int = 0, indent: int = 0) -> bytes:
+        """Format the subtree rooted at node_idx (indent=0 produces compact JSON)."""
+        doc = self._require_open()
+        if node_idx < 0 or node_idx >= self._node_count:
+            raise IndexError(f"node index {node_idx} out of range (node_count={self._node_count})")
+        if indent < 0:
+            raise ValueError("indent must be non-negative")
+        data_arg, data_len = _buf_arg(self._data)
+        out_buf = ctypes.c_void_p()
+        err = int(
+            self._lib.ratjson_format(
+                doc, data_arg, data_len, node_idx, indent, ctypes.byref(out_buf)
+            )
+        )
+        if err != ERR_OK:
+            raise RatJsonError(err, 0)
+        return _consume_buf(self._lib, out_buf)
+
+    def to_python(self, node_idx: int = 0) -> Any:
+        """Iteratively materialize the subtree rooted at node_idx into Python values."""
+        self._require_open()
+        node_count = self._node_count
+        if node_idx < 0 or node_idx >= node_count:
+            raise IndexError(f"node index {node_idx} out of range (node_count={node_count})")
+
+        data = self._data
+        lib = self._lib
+        tape_buf = self._tape_buf
+        nodes_ptr = self._nodes_ptr
+        unpack_from = _NODE_STRUCT.unpack_from
+
+        def decode_string(start: int, end: int, flags: int) -> str:
+            raw = data[start:end]
+            if flags & FLAG_HAS_ESCAPE:
+                try:
+                    raw = _unescape_raw(lib, raw)
+                except RatJsonError as exc:
+                    raise RatJsonError(exc.code, start, exc.message) from None
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise RatJsonError(ERR_INVALID_UTF8, start, str(exc)) from None
+
+        # Explicit stack avoids Python recursion limits on deeply nested payloads.
+        # Each frame is [kind, container, pending_key].
+        stack: list[list[Any]] = []
+        idx = node_idx
+
+        while True:
+            if tape_buf is not None:
+                tag, flags, _pad, _count, start, end, _extra = unpack_from(
+                    tape_buf, idx * _NODE_SIZE
+                )
+            else:
+                node = nodes_ptr[idx]
+                tag = node.tag
+                flags = node.flags
+                start = node.start
+                end = node.end
+
+            if tag == TAG_OBJECT_START:
+                stack.append([_FRAME_OBJECT, {}, None])
+                idx += 1
+                continue
+
+            if tag == TAG_ARRAY_START:
+                stack.append([_FRAME_ARRAY, [], None])
+                idx += 1
+                continue
+
+            if tag == TAG_KEY:
+                if not stack or stack[-1][0] != _FRAME_OBJECT:
+                    if not stack:
+                        return decode_string(start, end, flags)
+                    raise RatJsonError(ERR_UNEXPECTED_BYTE, start, "unexpected object key token")
+                stack[-1][2] = decode_string(start, end, flags)
+                idx += 1
+                continue
+
+            if tag == TAG_OBJECT_END or tag == TAG_ARRAY_END:
+                if not stack:
+                    raise RatJsonError(ERR_UNEXPECTED_BYTE, start, "unexpected container end token")
+                frame = stack.pop()
+                expected_kind = _FRAME_OBJECT if tag == TAG_OBJECT_END else _FRAME_ARRAY
+                if frame[0] != expected_kind:
+                    raise RatJsonError(ERR_UNEXPECTED_BYTE, start, "mismatched container end token")
+                value = frame[1]
+            elif tag == TAG_STRING:
+                value = decode_string(start, end, flags)
+            elif tag == TAG_NUMBER:
+                raw_num = data[start:end]
+                if flags & FLAG_IS_FLOAT:
+                    value = float(raw_num)
+                else:
+                    value = int(raw_num)
+            elif tag == TAG_TRUE:
+                value = True
+            elif tag == TAG_FALSE:
+                value = False
+            elif tag == TAG_NULL:
+                value = None
+            else:
+                raise RatJsonError(ERR_UNEXPECTED_BYTE, start, f"unknown tape tag {tag}")
+
+            if not stack:
+                return value
+
+            parent = stack[-1]
+            if parent[0] == _FRAME_ARRAY:
+                parent[1].append(value)
+            else:
+                key = parent[2]
+                if key is None:
+                    raise RatJsonError(ERR_UNEXPECTED_BYTE, start, "missing object key before value")
+                parent[1][key] = value
+                parent[2] = None
+            idx += 1
+
+    def iter_children(self, node_idx: int = 0) -> Iterator[int]:
+        """Yield direct child tape indices for an array or object node."""
+        self._require_open()
+        if node_idx < 0 or node_idx >= self._node_count:
+            raise IndexError(f"node index {node_idx} out of range (node_count={self._node_count})")
+        tag, _flags, _start, _end, extra = self._read_node(node_idx)
+        if tag not in (TAG_ARRAY_START, TAG_OBJECT_START):
+            return
+        cur = node_idx + 1
+        end_idx = min(extra, self._node_count)
+        while cur < end_idx:
+            yield cur
+            c_tag, _cf, _cs, _ce, c_extra = self._read_node(cur)
+            if c_tag in (TAG_ARRAY_START, TAG_OBJECT_START) and c_extra >= cur:
+                cur = c_extra + 1
+            else:
+                cur += 1
+
+
+def version(lib_path: str | os.PathLike[str] | None = None) -> int:
+    """Return the packed ABI version (0x00MMmm / 0x000100)."""
+    return int(_get_lib(lib_path).ratjson_version())
+
+
+def validate(
+    data: bytes | bytearray | str,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> bool:
+    """Validate UTF-8 RFC 8259 JSON without constructing a tape."""
+    lib = _get_lib(lib_path)
+    raw = _to_bytes(data)
+    ptr, length = _buf_arg(raw)
+    err_offset = ctypes.c_size_t(0)
+    code = int(lib.ratjson_validate(ptr, length, ctypes.byref(err_offset)))
+    return code == ERR_OK
+
+
+def validate_or_raise(
+    data: bytes | bytearray | str,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> None:
+    """Validate UTF-8 RFC 8259 JSON, raising RatJsonError on invalid input."""
+    lib = _get_lib(lib_path)
+    raw = _to_bytes(data)
+    ptr, length = _buf_arg(raw)
+    err_offset = ctypes.c_size_t(0)
+    code = int(lib.ratjson_validate(ptr, length, ctypes.byref(err_offset)))
+    if code != ERR_OK:
+        raise RatJsonError(code, int(err_offset.value))
+
+
+def parse(
+    data: bytes | bytearray | str,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> Document:
+    """Parse UTF-8 RFC 8259 JSON into a Document retaining the input bytes."""
+    lib = _get_lib(lib_path)
+    raw = _to_bytes(data)
+    ptr, length = _buf_arg(raw)
+    err_code = ctypes.c_uint32(0)
+    err_offset = ctypes.c_size_t(0)
+    doc = lib.ratjson_parse(ptr, length, ctypes.byref(err_code), ctypes.byref(err_offset))
+    if not doc:
+        code = int(err_code.value)
+        if code == ERR_OK:
+            code = ERR_UNEXPECTED_EOF
+        raise RatJsonError(code, int(err_offset.value))
+    return Document(lib, int(doc), raw)
+
+
+def unescape(
+    raw: bytes | bytearray | str,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> bytes:
+    """Unescape JSON string interior bytes (excluding surrounding quotes)."""
+    lib = _get_lib(lib_path)
+    return _unescape_raw(lib, _to_bytes(raw))
+
+
+def loads(
+    data: bytes | bytearray | str,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> Any:
+    """Parse UTF-8 JSON and materialize the entire document into Python objects."""
+    with parse(data, lib_path=lib_path) as doc:
+        return doc.to_python(0)
+
+
+def fmt(
+    data: bytes | bytearray | str,
+    indent: int = 0,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> bytes:
+    """Parse and reformat JSON as compact (indent=0) or pretty-printed bytes."""
+    with parse(data, lib_path=lib_path) as doc:
+        return doc.fmt(0, indent=indent)
