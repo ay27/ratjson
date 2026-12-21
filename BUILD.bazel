@@ -1,0 +1,14 @@
+alias(
+    name = "ratjson",
+    actual = "//crates/json_cli:ratjson",
+)
+
+alias(
+    name = "ratjson_o3",
+    actual = "//crates/json_cli:ratjson_o3",
+)
+
+alias(
+    name = "libratjson.so",
+    actual = "//crates/json_ffi:libratjson.so",
+)

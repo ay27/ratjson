@@ -1,0 +1,21 @@
+# Bazel build outputs
+bazel-*
+
+# Local environment & remote sync settings
+.env.local
+
+# Build / benchmark artifacts & downloaded corpora
+out/
+target/
+*.so
+bench/corpora/
+bench/JSONTestSuite/
+bench/results/
+build/
+dist/
+*.egg-info/
+
+# Python / OS noise
+__pycache__/
+*.pyc
+.DS_Store
