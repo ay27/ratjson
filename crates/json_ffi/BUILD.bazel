@@ -1,0 +1,33 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_join", "rattle_library")
+
+rattle_library(
+    name = "json_ffi",
+    cc_deps = [],
+    proved = False,
+    deps = [
+        "//crates/json_core",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_exports(
+    name = "exports",
+    crate = ":json_ffi",
+)
+
+cc_binary(
+    name = "shared_image",
+    linkshared = True,
+    tags = ["manual"],
+    deps = [":exports"],
+)
+
+rattle_join(
+    name = "libratjson.so",
+    crate = ":json_ffi",
+    image = ":shared_image",
+    o3 = True,
+    visibility = ["//visibility:public"],
+    whole_program = True,
+)

@@ -1,0 +1,37 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+cc_library(
+    name = "ratjson_header",
+    hdrs = ["ratjson.h"],
+    visibility = ["//visibility:public"],
+)
+
+cc_binary(
+    name = "smoke_test",
+    srcs = ["smoke_test.c"],
+    copts = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    linkopts = ["-ldl"],
+    deps = [":ratjson_header"],
+)
+
+sh_test(
+    name = "c_smoke_test",
+    size = "small",
+    srcs = ["load_test.sh"],
+    args = [
+        "$(rootpath :smoke_test)",
+        "$(rootpath //crates/json_ffi:libratjson.so)",
+    ],
+    data = [
+        ":smoke_test",
+        "//crates/json_ffi:libratjson.so",
+    ],
+    tags = ["runs_program"],
+)

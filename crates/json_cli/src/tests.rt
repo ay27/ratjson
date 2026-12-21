@@ -1,0 +1,205 @@
+//! Unit tests for `ratjson` CLI argument parsing and formatting helpers.
+
+use crate::args::{BenchMode, CliAction, DEFAULT_BENCH_ITERS, DEFAULT_PRETTY_INDENT, parse_args};
+use crate::{compute_median_ns, format_bench_json, format_fixed_3, format_stats_json};
+use json_core::TapeStats;
+
+fn to_args(items: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        out.push(String::from(items[i]));
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn parse_help_and_version() {
+    let h1 = to_args(&["-h"]);
+    assert!(match parse_args(h1.as_slice()) {
+        Ok(CliAction::Help) => true,
+        _ => false,
+    });
+    let h2 = to_args(&["--help"]);
+    assert!(match parse_args(h2.as_slice()) {
+        Ok(CliAction::Help) => true,
+        _ => false,
+    });
+    let v1 = to_args(&["-V"]);
+    assert!(match parse_args(v1.as_slice()) {
+        Ok(CliAction::Version) => true,
+        _ => false,
+    });
+    let v2 = to_args(&["--version"]);
+    assert!(match parse_args(v2.as_slice()) {
+        Ok(CliAction::Version) => true,
+        _ => false,
+    });
+}
+
+#[test]
+fn parse_all_subcommands() {
+    let a_val = to_args(&["validate", "-"]);
+    match parse_args(a_val.as_slice()) {
+        Ok(CliAction::Validate { input }) => assert_eq!(input.as_str(), "-"),
+        _ => panic!("expected Validate"),
+    }
+
+    let a_fmt_compact = to_args(&["fmt", "in.json"]);
+    match parse_args(a_fmt_compact.as_slice()) {
+        Ok(CliAction::Fmt {
+            input,
+            pretty_indent,
+        }) => {
+            assert_eq!(input.as_str(), "in.json");
+            assert!(pretty_indent.is_none());
+        }
+        _ => panic!("expected compact Fmt"),
+    }
+
+    let a_fmt_pretty = to_args(&["fmt", "--pretty", "in.json"]);
+    match parse_args(a_fmt_pretty.as_slice()) {
+        Ok(CliAction::Fmt {
+            input,
+            pretty_indent,
+        }) => {
+            assert_eq!(input.as_str(), "in.json");
+            assert_eq!(pretty_indent, Some(DEFAULT_PRETTY_INDENT));
+        }
+        _ => panic!("expected default pretty Fmt"),
+    }
+
+    let a_fmt_pretty_n = to_args(&["fmt", "--pretty", "4", "-"]);
+    match parse_args(a_fmt_pretty_n.as_slice()) {
+        Ok(CliAction::Fmt {
+            input,
+            pretty_indent,
+        }) => {
+            assert_eq!(input.as_str(), "-");
+            assert_eq!(pretty_indent, Some(4));
+        }
+        _ => panic!("expected pretty 4 Fmt"),
+    }
+
+    let a_fmt_pretty_eq = to_args(&["fmt", "--pretty=0", "a.json"]);
+    match parse_args(a_fmt_pretty_eq.as_slice()) {
+        Ok(CliAction::Fmt {
+            input,
+            pretty_indent,
+        }) => {
+            assert_eq!(input.as_str(), "a.json");
+            assert!(pretty_indent.is_none());
+        }
+        _ => panic!("expected pretty=0 compact Fmt"),
+    }
+
+    let a_get = to_args(&["get", "--raw", "/a/b", "-"]);
+    match parse_args(a_get.as_slice()) {
+        Ok(CliAction::Get { raw, path, input }) => {
+            assert!(raw);
+            assert_eq!(path.as_str(), "/a/b");
+            assert_eq!(input.as_str(), "-");
+        }
+        _ => panic!("expected Get"),
+    }
+
+    let a_get_root = to_args(&["get", "", "doc.json"]);
+    match parse_args(a_get_root.as_slice()) {
+        Ok(CliAction::Get { raw, path, input }) => {
+            assert!(!raw);
+            assert_eq!(path.as_str(), "");
+            assert_eq!(input.as_str(), "doc.json");
+        }
+        _ => panic!("expected Get root"),
+    }
+
+    let a_stats = to_args(&["stats", "--", "-weird.json"]);
+    match parse_args(a_stats.as_slice()) {
+        Ok(CliAction::Stats { input }) => assert_eq!(input.as_str(), "-weird.json"),
+        _ => panic!("expected Stats"),
+    }
+
+    let a_bench_default = to_args(&["bench", "data.json"]);
+    match parse_args(a_bench_default.as_slice()) {
+        Ok(CliAction::Bench { input, iters, mode }) => {
+            assert_eq!(input.as_str(), "data.json");
+            assert_eq!(iters, DEFAULT_BENCH_ITERS);
+            assert!(mode == BenchMode::Parse);
+        }
+        _ => panic!("expected default Bench"),
+    }
+
+    let a_bench = to_args(&["bench", "--iters", "25", "--mode=fmt", "data.json"]);
+    match parse_args(a_bench.as_slice()) {
+        Ok(CliAction::Bench { input, iters, mode }) => {
+            assert_eq!(input.as_str(), "data.json");
+            assert_eq!(iters, 25);
+            assert!(mode == BenchMode::Fmt);
+        }
+        _ => panic!("expected fmt Bench"),
+    }
+}
+
+#[test]
+fn parse_invalid_invocations() {
+    let cases: [&[&str]; 14] = [
+        &[],
+        &["unknown"],
+        &["validate"],
+        &["validate", "a.json", "b.json"],
+        &["fmt", "--pretty=99", "a.json"],
+        &["fmt", "--bogus", "a.json"],
+        &["get", "/a"],
+        &["get", "--raw=1", "/a", "b.json"],
+        &["stats", "--bad", "a.json"],
+        &["bench"],
+        &["bench", "--iters", "0", "a.json"],
+        &["bench", "--mode", "invalid", "a.json"],
+        &["bench", "--iters", "abc", "a.json"],
+        &["--help", "extra"],
+    ];
+    let mut i: usize = 0;
+    while i < cases.len() {
+        let a = to_args(cases[i]);
+        assert!(parse_args(a.as_slice()).is_err());
+        i += 1;
+    }
+}
+
+#[test]
+fn fixed_point_median_and_json_formatters() {
+    assert_eq!(format_fixed_3(0, 0).as_str(), "0.000");
+    assert_eq!(format_fixed_3(5, 1000).as_str(), "0.005");
+    assert_eq!(format_fixed_3(42, 1000).as_str(), "0.042");
+    assert_eq!(format_fixed_3(1_500_000, 1_000_000).as_str(), "1.500");
+
+    let mut odd: [u64; 5] = [50, 10, 40, 20, 30];
+    assert_eq!(compute_median_ns(&mut odd), 30);
+
+    let mut even: [u64; 4] = [40, 10, 30, 20];
+    assert_eq!(compute_median_ns(&mut even), 25);
+
+    let mut max_pair: [u64; 2] = [u64::MAX, u64::MAX];
+    assert_eq!(compute_median_ns(&mut max_pair), u64::MAX);
+
+    let stats = TapeStats {
+        node_count: 10,
+        object_count: 1,
+        array_count: 2,
+        string_count: 3,
+        number_count: 4,
+        bool_count: 5,
+        null_count: 6,
+        max_depth: 7,
+    };
+    assert_eq!(
+        format_stats_json(42, &stats).as_str(),
+        "{\"bytes\":42,\"node_count\":10,\"object_count\":1,\"array_count\":2,\"string_count\":3,\"number_count\":4,\"bool_count\":5,\"null_count\":6,\"max_depth\":7}"
+    );
+
+    assert_eq!(
+        format_bench_json(BenchMode::Validate, 1_000_000, 5, 5_000_000, 1_000_000, 10, 5).as_str(),
+        "{\"mode\":\"validate\",\"bytes\":1000000,\"iters\":5,\"total_ms\":5.000,\"median_ms\":1.000,\"throughput_mb_s\":1000.000,\"node_count\":10,\"checksum\":5}"
+    );
+}

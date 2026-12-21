@@ -1,0 +1,379 @@
+//! CLI entry point for `ratjson`.
+
+#![dialect(Rust)]
+
+mod args;
+
+#[cfg(test)]
+mod tests;
+
+use args::{BenchMode, CliAction, VERSION_TEXT, help_text, parse_args};
+use json_core::{FLAG_HAS_ESCAPE, JsonError, TAG_STRING, TapeStats, error_message};
+use std::io::{Read, Write};
+use std::time::Instant;
+
+fn format_json_error(err: JsonError) -> String {
+    format!(
+        "json error (code {}): {} at byte offset {}",
+        err.code,
+        error_message(err.code),
+        err.offset
+    )
+}
+
+fn collect_args() -> Result<Vec<String>, String> {
+    let mut iter = std::env::args();
+    let _ = iter.next_bytes();
+    let mut out: Vec<String> = Vec::new();
+    while let Some(raw) = iter.next_bytes() {
+        match std::str::from_utf8(raw) {
+            Ok(s) => out.push(String::from(s)),
+            Err(_) => return Err(String::from("command-line argument is not valid UTF-8")),
+        }
+    }
+    Ok(out)
+}
+
+fn read_input(path: &str) -> Result<Vec<u8>, String> {
+    if path == "-" {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut stdin = std::io::stdin();
+        if let Err(e) = stdin.read_to_end(&mut buf) {
+            return Err(format!("failed to read stdin: {e}"));
+        }
+        return Ok(buf);
+    }
+    match std::fs::read(path) {
+        Ok(b) => Ok(b),
+        Err(e) => Err(format!("failed to read '{path}': {e}")),
+    }
+}
+
+fn write_stdout_with_newline(bytes: &[u8]) -> Result<(), String> {
+    let mut out = std::io::stdout();
+    if let Err(e) = out.write_all(bytes) {
+        return Err(format!("failed to write stdout: {e}"));
+    }
+    if let Err(e) = out.write_all(b"\n") {
+        return Err(format!("failed to write stdout: {e}"));
+    }
+    if let Err(e) = out.flush() {
+        return Err(format!("failed to flush stdout: {e}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn format_stats_json(bytes_len: usize, stats: &TapeStats) -> String {
+    format!(
+        "{{\"bytes\":{bytes_len},\"node_count\":{},\"object_count\":{},\"array_count\":{},\"string_count\":{},\"number_count\":{},\"bool_count\":{},\"null_count\":{},\"max_depth\":{}}}",
+        stats.node_count,
+        stats.object_count,
+        stats.array_count,
+        stats.string_count,
+        stats.number_count,
+        stats.bool_count,
+        stats.null_count,
+        stats.max_depth,
+    )
+}
+
+/// Formats `(num / den)` rounded toward zero with exactly 3 fractional decimal digits.
+pub(crate) fn format_fixed_3(num: u128, den: u128) -> String {
+    if den == 0 {
+        return String::from("0.000");
+    }
+    let scaled = match num.checked_mul(1000) {
+        Some(v) => v / den,
+        None => (num / den).saturating_mul(1000),
+    };
+    let whole = scaled / 1000;
+    let frac = scaled % 1000;
+    if frac < 10 {
+        format!("{whole}.00{frac}")
+    } else if frac < 100 {
+        format!("{whole}.0{frac}")
+    } else {
+        format!("{whole}.{frac}")
+    }
+}
+
+fn sort_u64(values: &mut [u64]) {
+    let n = values.len();
+    let mut gap = n / 2;
+    while gap > 0 {
+        let mut i = gap;
+        while i < n {
+            let temp = values[i];
+            let mut j = i;
+            while j >= gap && values[j - gap] > temp {
+                values[j] = values[j - gap];
+                j -= gap;
+            }
+            values[j] = temp;
+            i += 1;
+        }
+        gap /= 2;
+    }
+}
+
+pub(crate) fn compute_median_ns(durations: &mut [u64]) -> u64 {
+    let n = durations.len();
+    if n == 0 {
+        return 0;
+    }
+    sort_u64(durations);
+    let mid = n / 2;
+    if (n & 1) == 1 {
+        durations[mid]
+    } else {
+        let a = durations[mid - 1];
+        let b = durations[mid];
+        (a / 2) + (b / 2) + ((a & 1) & (b & 1))
+    }
+}
+
+pub(crate) fn format_bench_json(
+    mode: BenchMode,
+    bytes_len: usize,
+    iters: usize,
+    total_ns: u128,
+    median_ns: u64,
+    node_count: usize,
+    checksum: u64,
+) -> String {
+    let total_ms = format_fixed_3(total_ns, 1_000_000);
+    let median_ms = format_fixed_3(median_ns as u128, 1_000_000);
+    // Decimal MB/s: bytes / 1e6 / (median_ns / 1e9) = bytes * 1000 / median_ns.
+    let throughput = match (bytes_len as u128).checked_mul(1000) {
+        Some(num) => format_fixed_3(num, median_ns as u128),
+        None => String::from("0.000"),
+    };
+    format!(
+        "{{\"mode\":\"{}\",\"bytes\":{bytes_len},\"iters\":{iters},\"total_ms\":{total_ms},\"median_ms\":{median_ms},\"throughput_mb_s\":{throughput},\"node_count\":{node_count},\"checksum\":{checksum}}}",
+        mode.as_str(),
+    )
+}
+
+fn duration_to_u64_ns(ns: u128) -> u64 {
+    if ns > (u64::MAX as u128) {
+        u64::MAX
+    } else {
+        ns as u64
+    }
+}
+
+fn run_validate(input: &str) -> Result<(), String> {
+    let data = read_input(input)?;
+    match json_core::validate(data.as_slice()) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(format_json_error(err)),
+    }
+}
+
+fn run_fmt(input: &str, pretty_indent: Option<usize>) -> Result<(), String> {
+    let data = read_input(input)?;
+    let tape = match json_core::parse(data.as_slice()) {
+        Ok(t) => t,
+        Err(err) => return Err(format_json_error(err)),
+    };
+    let out = match pretty_indent {
+        None => json_core::format_compact(data.as_slice(), &tape),
+        Some(indent) => json_core::format_pretty(data.as_slice(), &tape, indent),
+    };
+    write_stdout_with_newline(out.as_slice())
+}
+
+fn run_get(raw: bool, path: &str, input: &str) -> Result<(), String> {
+    let data = read_input(input)?;
+    let slice = data.as_slice();
+    let tape = match json_core::parse(slice) {
+        Ok(t) => t,
+        Err(err) => return Err(format_json_error(err)),
+    };
+    let idx = match json_core::query_path(slice, &tape, path.as_bytes()) {
+        Ok(i) => i,
+        Err(err) => return Err(format_json_error(err)),
+    };
+    let nodes = tape.nodes.as_slice();
+    if idx >= nodes.len() {
+        return Err(String::from("query returned out-of-bounds tape index"));
+    }
+    let node = nodes[idx];
+    if raw && node.tag == TAG_STRING {
+        if node.start > node.end || node.end > slice.len() {
+            return Err(String::from("string node span is out of bounds"));
+        }
+        let span = match slice.get(node.start..node.end) {
+            Some(s) => s,
+            None => return Err(String::from("string node span is out of bounds")),
+        };
+        if (node.flags & FLAG_HAS_ESCAPE) != 0 {
+            let unescaped = match json_core::unescape_string(span) {
+                Ok(b) => b,
+                Err(err) => return Err(format_json_error(err)),
+            };
+            return write_stdout_with_newline(unescaped.as_slice());
+        }
+        return write_stdout_with_newline(span);
+    }
+    let out = json_core::format_node_compact(slice, &tape, idx);
+    write_stdout_with_newline(out.as_slice())
+}
+
+fn run_stats(input: &str) -> Result<(), String> {
+    let data = read_input(input)?;
+    let tape = match json_core::parse(data.as_slice()) {
+        Ok(t) => t,
+        Err(err) => return Err(format_json_error(err)),
+    };
+    let stats = json_core::tape_stats(&tape);
+    let line = format_stats_json(data.len(), &stats);
+    write_stdout_with_newline(line.as_bytes())
+}
+
+fn run_bench(input: &str, iters: usize, mode: BenchMode) -> Result<(), String> {
+    let data = match std::fs::read(input) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("failed to read '{input}': {e}")),
+    };
+    let slice = data.as_slice();
+    let mut durations: Vec<u64> = Vec::with_capacity(iters);
+    let mut total_ns: u128 = 0;
+    let mut node_count: usize = 0;
+    let mut checksum: u64 = 0;
+
+    match mode {
+        BenchMode::Validate => {
+            if let Err(err) = json_core::validate(slice) {
+                return Err(format_json_error(err));
+            }
+            let mut i: usize = 0;
+            while i < iters {
+                let start = Instant::now();
+                match json_core::validate(slice) {
+                    Ok(()) => {
+                        checksum = checksum.wrapping_add(1);
+                    }
+                    Err(err) => return Err(format_json_error(err)),
+                }
+                let elapsed = start.elapsed().as_nanos();
+                total_ns = total_ns.saturating_add(elapsed);
+                durations.push(duration_to_u64_ns(elapsed));
+                i += 1;
+            }
+        }
+        BenchMode::Parse => {
+            let warmup = match json_core::parse(slice) {
+                Ok(t) => t,
+                Err(err) => return Err(format_json_error(err)),
+            };
+            node_count = warmup.nodes.len();
+            let mut i: usize = 0;
+            while i < iters {
+                let start = Instant::now();
+                let tape = match json_core::parse(slice) {
+                    Ok(t) => t,
+                    Err(err) => return Err(format_json_error(err)),
+                };
+                let elapsed = start.elapsed().as_nanos();
+                node_count = tape.nodes.len();
+                checksum = checksum.wrapping_add(node_count as u64);
+                total_ns = total_ns.saturating_add(elapsed);
+                durations.push(duration_to_u64_ns(elapsed));
+                i += 1;
+            }
+        }
+        BenchMode::Fmt => {
+            let tape = match json_core::parse(slice) {
+                Ok(t) => t,
+                Err(err) => return Err(format_json_error(err)),
+            };
+            node_count = tape.nodes.len();
+            let warmup_out = json_core::format_compact(slice, &tape);
+            checksum = checksum.wrapping_add(warmup_out.len() as u64);
+            let mut i: usize = 0;
+            while i < iters {
+                let start = Instant::now();
+                let out = json_core::format_compact(slice, &tape);
+                let elapsed = start.elapsed().as_nanos();
+                checksum = checksum.wrapping_add(out.len() as u64);
+                total_ns = total_ns.saturating_add(elapsed);
+                durations.push(duration_to_u64_ns(elapsed));
+                i += 1;
+            }
+        }
+    }
+
+    let median_ns = compute_median_ns(durations.as_mut_slice());
+    let line = format_bench_json(
+        mode,
+        slice.len(),
+        iters,
+        total_ns,
+        median_ns,
+        node_count,
+        checksum,
+    );
+    write_stdout_with_newline(line.as_bytes())
+}
+
+fn run(raw_args: &[String]) -> i32 {
+    let action = match parse_args(raw_args) {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("ratjson: error: {msg}");
+            return 2;
+        }
+    };
+    let result = match action {
+        CliAction::Help => {
+            let mut out = std::io::stdout();
+            if let Err(e) = out.write_all(help_text().as_bytes()) {
+                Err(format!("failed to write stdout: {e}"))
+            } else if let Err(e) = out.flush() {
+                Err(format!("failed to flush stdout: {e}"))
+            } else {
+                Ok(())
+            }
+        }
+        CliAction::Version => {
+            let mut out = std::io::stdout();
+            if let Err(e) = out.write_all(VERSION_TEXT.as_bytes()) {
+                Err(format!("failed to write stdout: {e}"))
+            } else if let Err(e) = out.flush() {
+                Err(format!("failed to flush stdout: {e}"))
+            } else {
+                Ok(())
+            }
+        }
+        CliAction::Validate { input } => run_validate(input.as_str()),
+        CliAction::Fmt {
+            input,
+            pretty_indent,
+        } => run_fmt(input.as_str(), pretty_indent),
+        CliAction::Get { raw, path, input } => run_get(raw, path.as_str(), input.as_str()),
+        CliAction::Stats { input } => run_stats(input.as_str()),
+        CliAction::Bench { input, iters, mode } => run_bench(input.as_str(), iters, mode),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(msg) => {
+            eprintln!("ratjson: error: {msg}");
+            1
+        }
+    }
+}
+
+fn main() {
+    let raw_args = match collect_args() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("ratjson: error: {msg}");
+            std::process::exit(2);
+        }
+    };
+    let code = run(raw_args.as_slice());
+    if code != 0 {
+        std::process::exit(code);
+    }
+}

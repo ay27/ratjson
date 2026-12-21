@@ -1,0 +1,197 @@
+//! Thin C-ABI wrapper forwarding to `json_core`.
+
+#![targets("x86_64-linux")]
+
+use core::ptr;
+use core::slice;
+use json_core::{
+    ERR_NOT_FOUND, ERR_NULL_POINTER, ERR_OK, Tape, TapeNode, format_node_compact,
+    format_node_pretty, parse, query_pointer, unescape_string, validate,
+};
+use std::alloc::Heap;
+use std::sync::Arc;
+
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+const RATJSON_VERSION: u32 = 0x000100;
+
+/// Opaque document handle wrapping a parsed JSON tape.
+#[derive(Drop)]
+pub struct RatJsonDoc { tape: Tape }
+
+/// Opaque byte buffer handle returned by unescape/format calls.
+#[derive(Drop)]
+pub struct RatJsonBuf { bytes: Vec<u8> }
+
+unsafe fn slice_from_raw<'a>(data: *const u8, len: usize) -> Result<&'a [u8], u32> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if data.is_null() {
+        return Err(ERR_NULL_POINTER);
+    }
+    Ok(unsafe { slice::from_raw_parts(data, len) })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_version() -> u32 {
+    RATJSON_VERSION
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_validate(data: *const u8, len: usize, out_err_offset: *mut usize) -> u32 {
+    if !out_err_offset.is_null() { unsafe { *out_err_offset = 0 }; }
+    let input = match unsafe { slice_from_raw(data, len) } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match validate(input) {
+        Ok(()) => ERR_OK,
+        Err(err) => {
+            if !out_err_offset.is_null() { unsafe { *out_err_offset = err.offset }; }
+            err.code
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_parse(
+    data: *const u8,
+    len: usize,
+    out_err_code: *mut u32,
+    out_err_offset: *mut usize,
+) -> *mut RatJsonDoc {
+    if !out_err_code.is_null() { unsafe { *out_err_code = ERR_OK }; }
+    if !out_err_offset.is_null() { unsafe { *out_err_offset = 0 }; }
+    let input = match unsafe { slice_from_raw(data, len) } {
+        Ok(s) => s,
+        Err(code) => {
+            if !out_err_code.is_null() { unsafe { *out_err_code = code }; }
+            return ptr::null_mut();
+        }
+    };
+    match parse(input) {
+        Ok(tape) => Arc::into_raw(Arc::new(RatJsonDoc { tape })) as *mut RatJsonDoc,
+        Err(err) => {
+            if !out_err_code.is_null() { unsafe { *out_err_code = err.code }; }
+            if !out_err_offset.is_null() { unsafe { *out_err_offset = err.offset }; }
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_doc_free(doc: *mut RatJsonDoc) {
+    if !doc.is_null() {
+        let _ = unsafe { Arc::from_raw(doc as *const RatJsonDoc) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_doc_node_count(doc: *const RatJsonDoc) -> usize {
+    if doc.is_null() { 0 } else { unsafe { (*doc).tape.nodes.len() } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_doc_max_depth(doc: *const RatJsonDoc) -> usize {
+    if doc.is_null() { 0 } else { unsafe { (*doc).tape.max_depth } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_doc_nodes_ptr(doc: *const RatJsonDoc) -> *const TapeNode {
+    if doc.is_null() { ptr::null() } else { unsafe { (*doc).tape.nodes.as_slice().as_ptr() } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_query_pointer(
+    doc: *const RatJsonDoc,
+    data: *const u8,
+    len: usize,
+    pointer: *const u8,
+    pointer_len: usize,
+    out_node_idx: *mut usize,
+) -> u32 {
+    if !out_node_idx.is_null() { unsafe { *out_node_idx = 0 }; }
+    if doc.is_null() || out_node_idx.is_null() { return ERR_NULL_POINTER; }
+    let input = match unsafe { slice_from_raw(data, len) } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let ptr_bytes = match unsafe { slice_from_raw(pointer, pointer_len) } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match query_pointer(input, unsafe { &(*doc).tape }, ptr_bytes) {
+        Ok(idx) => {
+            unsafe { *out_node_idx = idx };
+            ERR_OK
+        }
+        Err(err) => err.code,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_unescape(
+    raw: *const u8,
+    raw_len: usize,
+    out_buf: *mut *mut RatJsonBuf,
+) -> u32 {
+    if out_buf.is_null() { return ERR_NULL_POINTER; }
+    unsafe { *out_buf = ptr::null_mut() };
+    let raw_bytes = match unsafe { slice_from_raw(raw, raw_len) } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match unescape_string(raw_bytes) {
+        Ok(bytes) => {
+            unsafe { *out_buf = Arc::into_raw(Arc::new(RatJsonBuf { bytes })) as *mut RatJsonBuf };
+            ERR_OK
+        }
+        Err(err) => err.code,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_format(
+    doc: *const RatJsonDoc,
+    data: *const u8,
+    len: usize,
+    node_idx: usize,
+    indent: u32,
+    out_buf: *mut *mut RatJsonBuf,
+) -> u32 {
+    if out_buf.is_null() { return ERR_NULL_POINTER; }
+    unsafe { *out_buf = ptr::null_mut() };
+    if doc.is_null() { return ERR_NULL_POINTER; }
+    let input = match unsafe { slice_from_raw(data, len) } {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let tape = unsafe { &(*doc).tape };
+    if node_idx >= tape.nodes.len() { return ERR_NOT_FOUND; }
+    let bytes = if indent == 0 {
+        format_node_compact(input, tape, node_idx)
+    } else {
+        format_node_pretty(input, tape, node_idx, indent as usize)
+    };
+    unsafe { *out_buf = Arc::into_raw(Arc::new(RatJsonBuf { bytes })) as *mut RatJsonBuf };
+    ERR_OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_buf_ptr(buf: *const RatJsonBuf) -> *const u8 {
+    if buf.is_null() { ptr::null() } else { unsafe { (*buf).bytes.as_slice().as_ptr() } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_buf_len(buf: *const RatJsonBuf) -> usize {
+    if buf.is_null() { 0 } else { unsafe { (*buf).bytes.len() } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ratjson_buf_free(buf: *mut RatJsonBuf) {
+    if !buf.is_null() {
+        let _ = unsafe { Arc::from_raw(buf as *const RatJsonBuf) };
+    }
+}
