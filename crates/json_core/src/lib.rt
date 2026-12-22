@@ -13,6 +13,7 @@
 #![targets("x86_64-linux")]
 #![total(derives)]
 
+mod num;
 mod parser;
 mod query;
 mod serialize;
@@ -23,6 +24,7 @@ mod utf8;
 #[cfg(test)]
 mod tests;
 
+pub use num::{parse_f64, parse_i64, parse_u64};
 pub use parser::{parse, parse_with_limits, validate, validate_with_limits};
 pub use query::{query_path, query_pointer};
 pub use serialize::{

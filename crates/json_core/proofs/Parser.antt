@@ -25,8 +25,6 @@ from Rattle.json_core.crate.needs use
     parser-scan_string-returns-then-b-eq34-clause-spec_eq-goal,
     parser-scan_string-returns-then-b-lt32-clause-spec_eq-goal,
     parser-scan_string-returns-then-cur-len-clause-spec_eq-goal,
-    parser-skip_digits-returns-clause-scalar_eq-goal,
-    parser-skip_digits-returns-clause-twin-goal,
     parser-validate_with_limits-loop-pos-preserved-goal,
     parser-validate_with_limits-returns-clause-refines_spec-goal,
     parser-validate_with_limits-returns-in_err-step-clause-refines_spec-goal,
@@ -491,22 +489,7 @@ validate_parse_equiv input limits v_res p_res hv hp hvt =
       )
   )
 
--- ---- Goal proofs for `skip_digits` and `increment_parent_count`
-
-pub parser-skip_digits-returns-clause-twin {𝓁} : parser-skip_digits-returns-clause-twin-goal {𝓁}
-parser-skip_digits-returns-clause-twin known =
-  ( known.loop-cur.invariant.0
-  , omega (known.loop-cur.invariant.1, known.len-len.ensures.value)
-  , known.loop-cur.invariant.2
-  , elim known.not-then-cur-len.branch [
-      | inl way ↦ λ b hget. absurd (grind (way.if-cur-len.is, known.len-len.ensures.value, hget, get_elem?-eq-none))
-      | inr way ↦ λ b hget. grind (hget, way.element-input.is, way.is_digit.ensures.spec, way.if-is_digit.is)
-    ]
-  )
-
-pub parser-skip_digits-returns-clause-scalar_eq {𝓁} : parser-skip_digits-returns-clause-scalar_eq-goal {𝓁}
-parser-skip_digits-returns-clause-scalar_eq known =
-  scan_twin_eq_scalar is_digit_byte known.args.input.now known.args.cur _ (parser-skip_digits-returns-clause-twin known)
+-- ---- Goal proof for `increment_parent_count`
 
 pub parser-increment_parent_count-returns-clause-kinds_same {𝓁} :
   parser-increment_parent_count-returns-clause-kinds_same-goal {𝓁}

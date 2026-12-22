@@ -4,7 +4,7 @@
 //!   `TapeNode` entries (only a 1-byte-per-depth container stack when nested).
 //! - `parse` / `parse_with_limits` emit a flat `Tape` proved to satisfy `valid_tape`.
 
-use crate::swar::{skip_plain_string, skip_ws};
+use crate::swar::{skip_digits_swar, skip_plain_string, skip_ws};
 use crate::types::{
     ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_INVALID_LITERAL, ERR_INVALID_NUMBER, ERR_NODE_LIMIT,
     ERR_TRAILING_DATA, ERR_UNEXPECTED_BYTE, ERR_UNEXPECTED_EOF, FLAG_HAS_ESCAPE, FLAG_IS_FLOAT,
@@ -71,17 +71,13 @@ fn is_digit(b: u8) -> bool
 
 #[inline(always)]
 #[total]
-fn skip_digits(input: &[u8], mut cur: usize) -> usize
+fn skip_digits(input: &[u8], cur: usize) -> usize
     requires cur_le { cur ≤ length input.now }
     ensures mono { (cur ≤ result) × (result ≤ length input.now) }
     ensures twin { swar_spec.scan_twin_spec parser_spec.is_digit_byte input.now cur result }
     ensures scalar_eq { result ≡ swar_spec.scan_while parser_spec.is_digit_byte input.now cur }
 {
-    let len = input.len();
-    while cur < len && is_digit(input[cur]) {
-        cur += 1;
-    }
-    cur
+    skip_digits_swar(input, cur)
 }
 
 /// Scans a JSON string starting at `pos` (where `input[pos] == b'"'`).

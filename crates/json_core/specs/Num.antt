@@ -1,0 +1,76 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.json_core.specs.Parser use spec_scan_number
+from Rattle.json_core.specs.Swar use is_digit_byte
+from Rattle.json_core.types use types-JsonError
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb,
+    not, pos, true, ℕ, ℤ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+
+-- True iff every byte in `xs` is an ASCII decimal digit (`'0'..'9'`).
+unfoldable pub all_digits : List ℕ → Bool
+all_digits [] = true
+all_digits (b ∷ rest) = is_digit_byte b && all_digits rest
+
+-- Strict RFC 8259 unsigned integer grammar: `"0"` or `[1-9][0-9]*`.
+abbrev pub valid_uint_bytes : List ℕ → Bool
+valid_uint_bytes [] = false
+valid_uint_bytes (b ∷ rest) =
+  cond (eqb b 48)
+    (eqb (length rest) 0)
+    (leb 49 b && leb b 57 && all_digits rest)
+
+-- Strict RFC 8259 signed integer grammar: optional `'-'` followed by `valid_uint_bytes`.
+abbrev pub valid_int_bytes : List ℕ → Bool
+valid_int_bytes [] = false
+valid_int_bytes (b ∷ rest) =
+  cond (eqb b 45) (valid_uint_bytes rest) (valid_uint_bytes (b ∷ rest))
+
+-- Exact mathematical base-10 value of a byte list (left-to-right accumulator).
+unfoldable pub dec_val_acc : List ℕ → ℕ → ℕ
+dec_val_acc [] acc = acc
+dec_val_acc (b ∷ rest) acc = dec_val_acc rest (acc * 10 + (b - 48))
+
+-- Exact mathematical unsigned base-10 value in ℕ.
+abbrev pub dec_val : List ℕ → ℕ
+dec_val xs = dec_val_acc xs 0
+
+-- Exact mathematical signed base-10 value in ℤ.
+-- Per RFC 8259 numeric semantics, `"-0"` equals integer zero (`0 -ℤ 0 = 0`).
+abbrev pub signed_dec_val : List ℕ → ℤ
+signed_dec_val [] = pos 0
+signed_dec_val (b ∷ rest) =
+  cond (eqb b 45) (pos 0 -ℤ pos (dec_val rest)) (pos (dec_val (b ∷ rest)))
+
+abbrev pub U64_MAX_NAT : ℕ
+U64_MAX_NAT = 18446744073709551615
+
+abbrev pub I64_MAX_INT : ℤ
+I64_MAX_INT = pos 9223372036854775807
+
+abbrev pub I64_MIN_INT : ℤ
+I64_MIN_INT = pos 0 -ℤ pos 9223372036854775808
+
+-- Complete functional specification of `parse_u64`.
+abbrev pub parse_u64_spec : List ℕ → Result ℕ types-JsonError → Type 0
+parse_u64_spec raw res =
+  elim res [
+    | Ok v ↦ (valid_uint_bytes raw ≡ true) × (v ≡ dec_val raw)
+    | Err e ↦ (e.code ≡ 8) × ((valid_uint_bytes raw ≡ false) ⊎ (U64_MAX_NAT < dec_val raw))
+  ]
+
+-- Complete functional specification of `parse_i64`.
+abbrev pub parse_i64_spec : List ℕ → Result ℤ types-JsonError → Type 0
+parse_i64_spec raw res =
+  elim res [
+    | Ok v ↦ (valid_int_bytes raw ≡ true) × (v ≡ signed_dec_val raw)
+    | Err e ↦
+      (e.code ≡ 8)
+      × ((valid_int_bytes raw ≡ false)
+         ⊎ (signed_dec_val raw <ℤ I64_MIN_INT)
+         ⊎ (I64_MAX_INT <ℤ signed_dec_val raw))
+  ]
+
+-- Exact full-slice RFC 8259 number syntax predicate (reusing `spec_scan_number`).
+abbrev pub valid_rfc8259_number : List ℕ → Type 0
+valid_rfc8259_number raw = spec_scan_number raw 0 ≡ Ok (length raw)

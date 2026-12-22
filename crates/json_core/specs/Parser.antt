@@ -1,5 +1,6 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.json_core.specs.Swar use is_plain_str_byte, is_ws_byte, scan_while
+pub from Rattle.json_core.specs.Swar use is_digit_byte
 from Rattle.json_core.specs.Utf8 use is_utf8_cont_b
 from Rattle.json_core.types use types-JsonError, types-ParseLimits, types-Tape
 from RattleGenerated.Prelude use
@@ -133,9 +134,6 @@ abbrev pub spec_validate_escape : List ℕ → ℕ → Result ℕ types-JsonErro
 spec_validate_escape input pos = map_ok (λ p. p.0) (spec_parse_escape input pos)
 
 -- ---- Pure functional leaf specs: literals, numbers, strings, scalars
-
-abbrev pub is_digit_byte : ℕ → Bool
-is_digit_byte b = leb 48 b && leb b 57
 
 unfoldable pub spec_match_lit_loop : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → types-JsonError
 spec_match_lit_loop input pat pos rem i zero = mk_err 1 (length input)

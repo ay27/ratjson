@@ -18,6 +18,9 @@ is_plain_str_byte b = leb 32 b && ltb b 128 && not (eqb b 34) && not (eqb b 92)
 abbrev pub is_plain_unesc_byte : ℕ → Bool
 is_plain_unesc_byte b = leb 32 b && ltb b 128 && not (eqb b 92)
 
+abbrev pub is_digit_byte : ℕ → Bool
+is_digit_byte b = leb 48 b && leb b 57
+
 -- Every byte in `xs[lo..hi)` satisfies `pred`.
 abbrev pub all_satisfy : (ℕ → Bool) → List ℕ → ℕ → ℕ → Type 0
 all_satisfy pred xs lo hi =

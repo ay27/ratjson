@@ -2,20 +2,36 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.json_core.specs use valid_nodes
-from Rattle.json_core.specs.Swar use all_satisfy, is_plain_str_byte, is_plain_unesc_byte, is_ws_byte
+from Rattle.json_core.specs.Swar use all_satisfy, is_digit_byte, is_plain_str_byte, is_plain_unesc_byte, is_ws_byte
 from Rattle.json_core.specs.Utf8 use valid_utf8
+from Rattle.json_core.specs.Num use dec_val, dec_val_acc
 from Rattle.json_core.specs.Parser use
-    is_digit_byte, map_bool, pat_false, pat_null, pat_true, spec_eval, spec_match_lit_loop,
+    map_bool, pat_false, pat_null, pat_true, spec_eval, spec_match_lit_loop,
     spec_run, spec_scan_string, spec_scan_string_from
 from Rattle.json_core.specs.RoundTrip use
     map_fmt_frame, map_frame_view, map_node_view, spec_fmt_run, spec_tape_eval, spec_tape_run
 from Rattle.json_core.crate.given use
+    num-biguint_from_digits-given,
+    num-extract_exact_digits-given,
+    num-impl-BigUint-add_u32-given,
+    num-impl-BigUint-clone_buf-given,
+    num-impl-BigUint-cmp_ref-given,
+    num-impl-BigUint-mul_pow5-given,
+    num-impl-BigUint-mul_u32-given,
+    num-impl-BigUint-shl-given,
+    num-impl-BigUint-shr1_assign-given,
+    num-impl-BigUint-sub_assign-given,
+    num-impl-BigUint-trim-given,
+    num-parse_f64_fallback-given,
+    num-parse_u64-given,
+    num-scan_exp_digits-given,
+    num-scan_frac_digits-given,
+    num-scan_int_digits-given,
     parser-match_false-given,
     parser-match_null-given,
     parser-match_true-given,
     parser-parse_with_limits-given,
     parser-scan_string-given,
-    parser-skip_digits-given,
     parser-validate_with_limits-given,
     query-eq_bytes-given,
     query-parse_array_index-given,
@@ -27,9 +43,10 @@ from Rattle.json_core.crate.given use
     serialize-format_node_into-given,
     serialize-push_indent-given,
     serialize-tape_stats-given,
+    swar-skip_digits_swar-given,
     swar-skip_plain_string-given,
     swar-skip_plain_unescape-given,
-    swar-skip_ws-given,
+    swar-skip_ws_swar-given,
     utf8-unescape_string-given
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -37,8 +54,8 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 
-abbrev pub swar-skip_ws {𝓁} : swar-skip_ws-given {𝓁, _}
-swar-skip_ws = record {
+abbrev pub swar-skip_ws_swar {𝓁} : swar-skip_ws_swar-given {𝓁, _}
+swar-skip_ws_swar = record {
   loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_ws_byte now.args.input.now now.args.pos now.pos;
   loop-len-measure = λ now. now.len - now.pos;
   loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_ws_byte now.args.input.now now.args.pos now.pos;
@@ -58,6 +75,14 @@ swar-skip_plain_unescape = record {
   loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_plain_unesc_byte now.args.input.now now.args.pos now.pos;
   loop-len-measure = λ now. now.len - now.pos;
   loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_plain_unesc_byte now.args.input.now now.args.pos now.pos;
+  loop-pos-measure = λ now. now.len - now.pos;
+}
+
+abbrev pub swar-skip_digits_swar {𝓁} : swar-skip_digits_swar-given {𝓁, _}
+swar-skip_digits_swar = record {
+  loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_digit_byte now.args.input.now now.args.pos now.pos;
+  loop-len-measure = λ now. now.len - now.pos;
+  loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_digit_byte now.args.input.now now.args.pos now.pos;
   loop-pos-measure = λ now. now.len - now.pos;
 }
 
@@ -101,15 +126,6 @@ parser-scan_string = record {
     × (now.cur ≤ now.len)
     × (spec_scan_string_from now.args.input.now now.args.pos now.cur
        ≡ spec_scan_string now.args.input.now now.args.pos);
-  loop-cur-measure = λ now. now.len - now.cur;
-}
-
-abbrev pub parser-skip_digits {𝓁} : parser-skip_digits-given {𝓁, _}
-parser-skip_digits = record {
-  loop-cur = λ now.
-    (now.args.cur ≤ now.cur)
-    × (now.cur ≤ now.len)
-    × all_satisfy is_digit_byte now.args.input.now now.args.cur now.cur;
   loop-cur-measure = λ now. now.len - now.cur;
 }
 
@@ -211,4 +227,123 @@ abbrev pub serialize-tape_stats {𝓁} : serialize-tape_stats-given {𝓁, _}
 serialize-tape_stats = record {
   loop-i = λ now. now.i ≤ now.nlen;
   loop-i-measure = λ now. now.nlen - now.i;
+}
+
+abbrev pub num-parse_u64 {𝓁} : num-parse_u64-given {𝓁, _}
+num-parse_u64 = record {
+  loop-i = λ now.
+    (1 ≤ now.i)
+    × (now.i ≤ now.len)
+    × all_satisfy is_digit_byte now.args.raw.now 1 now.i
+    × (dec_val_acc (drop now.i now.args.raw.now) now.acc ≡ dec_val now.args.raw.now);
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub num-scan_int_digits {𝓁} : num-scan_int_digits-given {𝓁, _}
+num-scan_int_digits = record {
+  loop-cur = λ now.
+    (now.args.start ≤ now.cur)
+    × (now.cur ≤ now.len)
+    × all_satisfy is_digit_byte now.args.raw.now now.args.start now.cur;
+  loop-cur-measure = λ now. now.len - now.cur;
+}
+
+abbrev pub num-scan_frac_digits {𝓁} : num-scan_frac_digits-given {𝓁, _}
+num-scan_frac_digits = record {
+  loop-cur = λ now.
+    (now.args.start ≤ now.cur)
+    × (now.cur ≤ now.len)
+    × all_satisfy is_digit_byte now.args.raw.now now.args.start now.cur;
+  loop-cur-measure = λ now. now.len - now.cur;
+}
+
+abbrev pub num-scan_exp_digits {𝓁} : num-scan_exp_digits-given {𝓁, _}
+num-scan_exp_digits = record {
+  loop-cur = λ now.
+    (now.args.start ≤ now.cur)
+    × (now.cur ≤ now.len)
+    × all_satisfy is_digit_byte now.args.raw.now now.args.start now.cur;
+  loop-cur-measure = λ now. now.len - now.cur;
+}
+
+abbrev pub num-impl-BigUint-clone_buf {𝓁} : num-impl-BigUint-clone_buf-given {𝓁, _}
+num-impl-BigUint-clone_buf = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub num-impl-BigUint-trim {𝓁} : num-impl-BigUint-trim-given {𝓁, _}
+num-impl-BigUint-trim = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. length now.self.limbs;
+}
+
+abbrev pub num-impl-BigUint-mul_u32 {𝓁} : num-impl-BigUint-mul_u32-given {𝓁, _}
+num-impl-BigUint-mul_u32 = record {
+  loop-i = λ now. (now.i ≤ now.n) × (length now.self.old.limbs ≡ now.n);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub num-impl-BigUint-add_u32 {𝓁} : num-impl-BigUint-add_u32-given {𝓁, _}
+num-impl-BigUint-add_u32 = record {
+  loop-i = λ now. (now.i ≤ now.n) × (length now.self.old.limbs ≡ now.n) × (now.carry < 2 ^ 32);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub num-impl-BigUint-mul_pow5 {𝓁} : num-impl-BigUint-mul_pow5-given {𝓁, _}
+num-impl-BigUint-mul_pow5 = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.k;
+  loop-k-2 = λ now. ⊤;
+  loop-k-2-measure = λ now. now.k;
+}
+
+abbrev pub num-impl-BigUint-shl {𝓁} : num-impl-BigUint-shl-given {𝓁, _}
+num-impl-BigUint-shl = record {
+  loop-z = λ now. now.z ≤ now.word_shift;
+  loop-z-measure = λ now. now.word_shift - now.z;
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+  loop-i-else-bit_shift-eq0 = λ now. now.i ≤ now.n;
+  loop-i-else-bit_shift-eq0-measure = λ now. now.n - now.i;
+}
+
+abbrev pub num-impl-BigUint-shr1_assign {𝓁} : num-impl-BigUint-shr1_assign-given {𝓁, _}
+num-impl-BigUint-shr1_assign = record {
+  loop-i = λ now. (now.i ≤ now.n) × (length now.self.old.limbs ≡ now.n);
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub num-impl-BigUint-cmp_ref {𝓁} : num-impl-BigUint-cmp_ref-given {𝓁, _}
+num-impl-BigUint-cmp_ref = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub num-impl-BigUint-sub_assign {𝓁} : num-impl-BigUint-sub_assign-given {𝓁, _}
+num-impl-BigUint-sub_assign = record {
+  loop-i = λ now. (now.i ≤ now.n) × (length now.self.old.limbs ≡ now.n) × (now.borrow ≤ 1);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub num-extract_exact_digits {𝓁} : num-extract_exact_digits-given {𝓁, _}
+num-extract_exact_digits = record {
+  loop-cur = λ now. now.cur ≤ now.len;
+  loop-cur-measure = λ now. now.len - now.cur;
+  loop-cur-then-raw-eq46 = λ now. now.cur ≤ now.len;
+  loop-cur-then-raw-eq46-measure = λ now. now.len - now.cur;
+}
+
+abbrev pub num-biguint_from_digits {𝓁} : num-biguint_from_digits-given {𝓁, _}
+num-biguint_from_digits = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+  loop-c = λ now. (now.i ≤ now.len) × (now.c ≤ 9) × (now.i ≡ now.i-initial + now.c);
+  loop-c-measure = λ now. now.len - now.i;
+}
+
+abbrev pub num-parse_f64_fallback {𝓁} : num-parse_f64_fallback-given {𝓁, _}
+num-parse_f64_fallback = record {
+  loop-step = λ now. now.step ≤ 53;
+  loop-step-measure = λ now. 53 - now.step;
 }

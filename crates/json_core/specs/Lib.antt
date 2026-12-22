@@ -16,6 +16,8 @@ pub mod Grammar
 pub from Grammar use *
 pub mod RoundTrip
 pub from RoundTrip use *
+pub mod Num
+pub from Num use *
 
 abbrev pub valid_node : ℕ → ℕ → types-TapeNode → Type 0
 valid_node input_len node_count n =

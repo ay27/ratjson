@@ -6,7 +6,13 @@ from Rattle.json_core.crate.needs use
     swar-eq_byte_lanes-returns-clause-lanes-goal,
     swar-eq_zero_lanes-returns-clause-lanes-goal,
     swar-first_hi_byte-returns-clause-first_nonzero-goal,
+    swar-non_digit_lanes-returns-clause-lanes-goal,
     swar-non_ws_lanes-returns-clause-lanes-goal,
+    swar-skip_digits_swar-loop-len-preserved-goal,
+    swar-skip_digits_swar-returns-clause-scalar_eq-goal,
+    swar-skip_digits_swar-returns-clause-twin-goal,
+    swar-skip_digits_swar-returns-then-bad-ne0-clause-scalar_eq-goal,
+    swar-skip_digits_swar-returns-then-bad-ne0-clause-twin-goal,
     swar-skip_plain_string-loop-len-preserved-goal,
     swar-skip_plain_string-returns-clause-scalar_eq-goal,
     swar-skip_plain_string-returns-clause-twin-goal,
@@ -18,15 +24,21 @@ from Rattle.json_core.crate.needs use
     swar-skip_plain_unescape-returns-then-b-eq92-clause-scalar_eq-goal,
     swar-skip_plain_unescape-returns-then-spec-ne0-clause-scalar_eq-goal,
     swar-skip_plain_unescape-returns-then-spec-ne0-clause-twin-goal,
-    swar-skip_ws-loop-len-preserved-goal,
-    swar-skip_ws-returns-clause-scalar_eq-goal,
-    swar-skip_ws-returns-clause-twin-goal,
-    swar-skip_ws-returns-then-bad-ne0-clause-scalar_eq-goal,
-    swar-skip_ws-returns-then-bad-ne0-clause-twin-goal,
+    swar-skip_ws-returns-then-b-gt32-clause-scalar_eq-goal,
+    swar-skip_ws-returns-then-b-gt32-clause-twin-goal,
+    swar-skip_ws-returns-then-input-gt32-clause-scalar_eq-goal,
+    swar-skip_ws-returns-then-input-gt32-clause-twin-goal,
+    swar-skip_ws-returns-then-pos-len-clause-scalar_eq-goal,
+    swar-skip_ws-returns-then-pos-len-clause-twin-goal,
+    swar-skip_ws_swar-loop-len-preserved-goal,
+    swar-skip_ws_swar-returns-clause-scalar_eq-goal,
+    swar-skip_ws_swar-returns-clause-twin-goal,
+    swar-skip_ws_swar-returns-then-bad-ne0-clause-scalar_eq-goal,
+    swar-skip_ws_swar-returns-then-bad-ne0-clause-twin-goal,
     swar-special_string_lanes-returns-clause-lanes-goal,
     swar-special_unescape_lanes-returns-clause-lanes-goal
 from Rattle.json_core.specs.Swar use
-    all_satisfy, byte_of, is_plain_str_byte, is_plain_unesc_byte, is_ws_byte,
+    all_satisfy, byte_of, is_digit_byte, is_plain_str_byte, is_plain_unesc_byte, is_ws_byte,
     scan_twin_spec, scan_while, scan_while_fuel, stops_at
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, bit_and, bit_or, bit_xor, cond, eqb, false, inl, inr, leb,
@@ -36,7 +48,7 @@ from native.Bits use
     bit_and-two-pow-sub-one, bit_not, bit_not_of_lt, bit_or-div-two-pow, bit_or-lt-two-pow,
     bit_or-mod-two-pow, bit_xor-div-two-pow, bit_xor-eq-zero_iff, bit_xor-mod-two-pow, digit_laws,
     eq_of_test_bit-eq, eq_of_test_bit-eq_of_lt, test_bit, test_bit-bit_not, test_bit-div-two-pow,
-    test_bit-mod-two-pow, test_bit_def
+    test_bit-mod-two-pow, test_bit_def, zero-test_bit
 from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or
 from native.Nat use div-div-eq-div-mul, div-one, mod-eq_of_lt, pow-add, zero-div, zero-lt-suc
 from std.Path use ap, ap₂, sym, ◌∙◌
@@ -244,6 +256,22 @@ byte-lt_20 b hb =
   let hv : v < 256 = omega (byte-bit_and-127 b) in
   byte-bit_and-128 (255 - v) omega ∙ ap (λ p. cond p 128 0) (grind_qf (byte-bit_and-127 b))
 
+byte-lt_30 :
+  (b : ℕ) → b < 256 →
+  bit_and (255 - (bit_and b 127 + 80)) 128 ≡ cond (ltb (b % 128) 48) 128 0
+byte-lt_30 b hb =
+  let v = bit_and b 127 + 80 in
+  let hv : v < 256 = omega (byte-bit_and-127 b) in
+  byte-bit_and-128 (255 - v) omega ∙ ap (λ p. cond p 128 0) (grind_qf (byte-bit_and-127 b))
+
+byte-gt_39 :
+  (b : ℕ) → b < 256 →
+  bit_and (bit_and b 127 + 70) 128 ≡ cond (ltb 57 (b % 128)) 128 0
+byte-gt_39 b hb =
+  let v = bit_and b 127 + 70 in
+  let hv : v < 256 = omega (byte-bit_and-127 b) in
+  byte-bit_and-128 v hv ∙ ap (λ p. cond p 128 0) (grind_qf (byte-bit_and-127 b))
+
 -- Reusable helper for `(w & MASK7F).wrapping_add(c * SPLAT_01)` when `c < 128`.
 wrapping_add-mask7f-lanes :
   (w c res : ℕ) →
@@ -367,143 +395,74 @@ swar-special_unescape_lanes-returns-clause-lanes known lane hlane =
   ∙ byte-bit_and-cond128 _
   ∙ ap (λ p. cond p 128 0) hbool
 
--- ---- Goal proof for `first_hi_byte`
+pub swar-non_digit_lanes-returns-clause-lanes {𝓁} : swar-non_digit_lanes-returns-clause-lanes-goal {𝓁}
+swar-non_digit_lanes-returns-clause-lanes known lane hlane =
+  let b = byte_of known.args.w lane in
+  let hadd1 : byte_of known.wrapping_add.result lane ≡ bit_and b 127 + 80 =
+    wrapping_add-mask7f-lanes known.args.w 80 known.wrapping_add.result known.ranges.w omega known.wrapping_add.ensures.value lane hlane in
+  let hlt30 : byte_of known.lt_30.result lane ≡ cond (ltb (b % 128) 48) 128 0 =
+    ap (λ v. byte_of v lane) known.lt_30.is
+    ∙ byte_of-bit_and (2 ^ 64 - 1 - known.wrapping_add.result) 9259542123273814144 lane
+    ∙ ap₂ bit_and (byte_of-bit_not64 known.wrapping_add.result lane known.wrapping_add.range hlane ∙ ap (λ v. 255 - v) hadd1) (byte_of-splat 128 lane omega hlane)
+    ∙ byte-lt_30 b omega in
+  let hadd2 : byte_of known.wrapping_add-2.result lane ≡ bit_and b 127 + 70 =
+    wrapping_add-mask7f-lanes known.args.w 70 known.wrapping_add-2.result known.ranges.w omega known.wrapping_add-2.ensures.value lane hlane in
+  let hgt39 : byte_of known.gt_39.result lane ≡ cond (ltb 57 (b % 128)) 128 0 =
+    ap (λ v. byte_of v lane) known.gt_39.is
+    ∙ byte_of-bit_and known.wrapping_add-2.result 9259542123273814144 lane
+    ∙ ap₂ bit_and hadd2 (byte_of-splat 128 lane omega hlane)
+    ∙ byte-gt_39 b omega in
+  let hna : byte_of known.non_ascii.result lane ≡ cond (leb 128 b) 128 0 =
+    ap (λ v. byte_of v lane) known.non_ascii.is
+    ∙ byte_of-bit_and known.args.w 9259542123273814144 lane
+    ∙ ap (bit_and b) (byte_of-splat 128 lane omega hlane)
+    ∙ byte-bit_and-128 b omega in
+  let hcomb : byte_of (bit_or (bit_or known.lt_30.result known.gt_39.result) known.non_ascii.result) lane
+              ≡ cond (ltb (b % 128) 48 || ltb 57 (b % 128) || leb 128 b) 128 0 =
+    byte_of-bit_or _ _ lane
+    ∙ ap₂ bit_or (byte_of-bit_or _ _ lane ∙ ap₂ bit_or hlt30 hgt39 ∙ byte-bit_or-cond128 _ _) hna
+    ∙ byte-bit_or-cond128 _ _ in
+  let hbool : (ltb (b % 128) 48 || ltb 57 (b % 128) || leb 128 b) ≡ not (is_digit_byte b) = grind_qf in
+  byte_of-bit_and _ 9259542123273814144 lane
+  ∙ ap₂ bit_and hcomb (byte_of-splat 128 lane omega hlane)
+  ∙ byte-bit_and-cond128 _
+  ∙ ap (λ p. cond p 128 0) hbool
 
-bit_and-shifted-mask : (w k m : ℕ) → bit_and w (m * 2 ^ k) ≡ bit_and (w / 2 ^ k) m * 2 ^ k
-bit_and-shifted-mask w k m = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+-- ---- Goal proof for `first_hi_byte` (via `trailing_zeros >> 3`)
 
-mask-lo32 : (w : ℕ) → bit_and w 4294967295 ≡ w % 2 ^ 32
-mask-lo32 = bit_and-two-pow-sub-one 32
+byte_of-zero-of-tz :
+  (m tz j : ℕ) → m % 2 ^ tz ≡ 0 → j < tz / 8 → byte_of m j ≡ 0
+byte_of-zero-of-tz m tz j hzeros hj =
+  eq_of_test_bit-eq_of_lt 8 (byte_of m j) 0 omega omega
+    λ i hi.
+      test_bit-mod-two-pow 8 (m / 2 ^ (8 * j)) i
+      ∙ ap (λ b. ltb i 8 && b) (test_bit-div-two-pow (8 * j) m i)
+      ∙ grind_qf (test_bit-mod-two-pow tz m (8 * j + i), hzeros, zero-test_bit (8 * j + i), zero-test_bit i)
 
-mask-lo16 : (w : ℕ) → bit_and w 65535 ≡ w % 2 ^ 16
-mask-lo16 = bit_and-two-pow-sub-one 16
-
-mask-lo8 : (w : ℕ) → bit_and w 255 ≡ w % 256
-mask-lo8 = bit_and-two-pow-sub-one 8
-
-mask-byte2 : (w : ℕ) → bit_and w 16711680 ≡ byte_of w 2 * 65536
-mask-byte2 w = bit_and-shifted-mask w 16 255 ∙ ap (λ v. v * 65536) (bit_and-two-pow-sub-one 8 (w / 65536))
-
-mask-mid16 : (w : ℕ) → bit_and w 281470681743360 ≡ (w / 2 ^ 32 % 65536) * 2 ^ 32
-mask-mid16 w = bit_and-shifted-mask w 32 65535 ∙ ap (λ v. v * 2 ^ 32) (bit_and-two-pow-sub-one 16 (w / 2 ^ 32))
-
-mask-byte4 : (w : ℕ) → bit_and w 1095216660480 ≡ byte_of w 4 * 2 ^ 32
-mask-byte4 w = bit_and-shifted-mask w 32 255 ∙ ap (λ v. v * 2 ^ 32) (bit_and-two-pow-sub-one 8 (w / 2 ^ 32))
-
-mask-byte6 : (w : ℕ) → bit_and w 71776119061217280 ≡ byte_of w 6 * 2 ^ 48
-mask-byte6 w = bit_and-shifted-mask w 48 255 ∙ ap (λ v. v * 2 ^ 48) (bit_and-two-pow-sub-one 8 (w / 2 ^ 48))
-
--- Direct finite-case helper: for `j < n` (with `n <= 7`), check each concrete lane!
-below0 : (w : ℕ) (j : ℕ) → j < 0 → byte_of w j ≡ 0
-below0 w j h = absurd omega
-
-below1 : (w : ℕ) → byte_of w 0 ≡ 0 → (j : ℕ) → j < 1 → byte_of w j ≡ 0
-below1 w h0 zero _ = h0
-below1 w _ (suc _) h = absurd omega
-
-below2 : (w : ℕ) → byte_of w 0 ≡ 0 → byte_of w 1 ≡ 0 → (j : ℕ) → j < 2 → byte_of w j ≡ 0
-below2 w h0 _ zero _ = h0
-below2 w _ h1 (suc zero) _ = h1
-below2 w _ _ (suc (suc _)) h = absurd omega
-
-below3 : (w : ℕ) → byte_of w 0 ≡ 0 → byte_of w 1 ≡ 0 → byte_of w 2 ≡ 0 → (j : ℕ) → j < 3 → byte_of w j ≡ 0
-below3 w h0 _ _ zero _ = h0
-below3 w _ h1 _ (suc zero) _ = h1
-below3 w _ _ h2 (suc (suc zero)) _ = h2
-below3 w _ _ _ (suc (suc (suc _))) h = absurd omega
-
-below4 : (w : ℕ) → byte_of w 0 ≡ 0 → byte_of w 1 ≡ 0 → byte_of w 2 ≡ 0 → byte_of w 3 ≡ 0 → (j : ℕ) → j < 4 → byte_of w j ≡ 0
-below4 w h0 _ _ _ zero _ = h0
-below4 w _ h1 _ _ (suc zero) _ = h1
-below4 w _ _ h2 _ (suc (suc zero)) _ = h2
-below4 w _ _ _ h3 (suc (suc (suc zero))) _ = h3
-below4 w _ _ _ _ (suc (suc (suc (suc _)))) h = absurd omega
-
-below5 : (w : ℕ) → byte_of w 0 ≡ 0 → byte_of w 1 ≡ 0 → byte_of w 2 ≡ 0 → byte_of w 3 ≡ 0 → byte_of w 4 ≡ 0 → (j : ℕ) → j < 5 → byte_of w j ≡ 0
-below5 w h0 _ _ _ _ zero _ = h0
-below5 w _ h1 _ _ _ (suc zero) _ = h1
-below5 w _ _ h2 _ _ (suc (suc zero)) _ = h2
-below5 w _ _ _ h3 _ (suc (suc (suc zero))) _ = h3
-below5 w _ _ _ _ h4 (suc (suc (suc (suc zero)))) _ = h4
-below5 w _ _ _ _ _ (suc (suc (suc (suc (suc _))))) h = absurd omega
-
-below6 : (w : ℕ) → byte_of w 0 ≡ 0 → byte_of w 1 ≡ 0 → byte_of w 2 ≡ 0 → byte_of w 3 ≡ 0 → byte_of w 4 ≡ 0 → byte_of w 5 ≡ 0 → (j : ℕ) → j < 6 → byte_of w j ≡ 0
-below6 w h0 _ _ _ _ _ zero _ = h0
-below6 w _ h1 _ _ _ _ (suc zero) _ = h1
-below6 w _ _ h2 _ _ _ (suc (suc zero)) _ = h2
-below6 w _ _ _ h3 _ _ (suc (suc (suc zero))) _ = h3
-below6 w _ _ _ _ h4 _ (suc (suc (suc (suc zero)))) _ = h4
-below6 w _ _ _ _ _ h5 (suc (suc (suc (suc (suc zero))))) _ = h5
-below6 w _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc _)))))) h = absurd omega
-
-below7 : (w : ℕ) → byte_of w 0 ≡ 0 → byte_of w 1 ≡ 0 → byte_of w 2 ≡ 0 → byte_of w 3 ≡ 0 → byte_of w 4 ≡ 0 → byte_of w 5 ≡ 0 → byte_of w 6 ≡ 0 → (j : ℕ) → j < 7 → byte_of w j ≡ 0
-below7 w h0 _ _ _ _ _ _ zero _ = h0
-below7 w _ h1 _ _ _ _ _ (suc zero) _ = h1
-below7 w _ _ h2 _ _ _ _ (suc (suc zero)) _ = h2
-below7 w _ _ _ h3 _ _ _ (suc (suc (suc zero))) _ = h3
-below7 w _ _ _ _ h4 _ _ (suc (suc (suc (suc zero)))) _ = h4
-below7 w _ _ _ _ _ h5 _ (suc (suc (suc (suc (suc zero))))) _ = h5
-below7 w _ _ _ _ _ _ h6 (suc (suc (suc (suc (suc (suc zero)))))) _ = h6
-below7 w _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc _))))))) h = absurd omega
+byte_of-nonzero-of-tz :
+  (m tz : ℕ) → m / 2 ^ tz % 2 ≡ 1 → byte_of m (tz / 8) ≢ 0
+byte_of-nonzero-of-tz m tz hbit hzero =
+  let k = tz / 8 in
+  let r = tz % 8 in
+  let htb : test_bit (byte_of m k) r ≡ true =
+    test_bit-mod-two-pow 8 (m / 2 ^ (8 * k)) r
+    ∙ ap (λ b. ltb r 8 && b) (test_bit-div-two-pow (8 * k) m r)
+    ∙ grind_qf (test_bit_def m tz, hbit) in
+  let hfz : test_bit (byte_of m k) r ≡ false =
+    ap (λ x. test_bit x r) hzero ∙ zero-test_bit r in
+  absurd (grind (htb, hfz))
 
 pub swar-first_hi_byte-returns-clause-first_nonzero {𝓁} : swar-first_hi_byte-returns-clause-first_nonzero-goal {𝓁}
 swar-first_hi_byte-returns-clause-first_nonzero known hne =
-  let m = known.args.mask in
-  let hm = known.ranges.mask in
-  elim known.if-mask-ne0.branch [
-    | inl w1 ↦
-      let h32 : m % 2 ^ 32 ≢ 0 = rw (mask-lo32 m) at w1.if-mask-ne0.is in
-      elim w1.if-mask-ne0-then-mask-ne0.branch [
-        | inl w2 ↦
-          let h16 : m % 2 ^ 16 ≢ 0 = rw (mask-lo16 m) at w2.if-mask-ne0-then-mask-ne0.is in
-          elim w2.if-mask-ne0-then-mask-ne0-2.branch [
-            | inl w3 ↦
-              let h8 : m % 256 ≢ 0 = rw (mask-lo8 m) at w3.if-mask-ne0-then-mask-ne0-2.is in
-              rw (w1.value-is, w2.value-is, w3.value-is) (below0 m, λ h. h8 (omega (h, div-one m)))
-            | inr w3 ↦
-              let h8 : m % 256 ≡ 0 = rw (mask-lo8 m) at w3.if-mask-ne0-then-mask-ne0-2.is in
-              rw (w1.value-is, w2.value-is, w3.value-is) (below1 m (omega (h8, div-one m)), λ h. h16 (omega (h8, h)))
-          ]
-        | inr w2 ↦
-          let h16 : m % 2 ^ 16 ≡ 0 = rw (mask-lo16 m) at w2.if-mask-ne0-then-mask-ne0.is in
-          elim w2.if-mask-ne0-else-mask-ne0.branch [
-            | inl w3 ↦
-              let hb2 : byte_of m 2 * 65536 ≢ 0 = rw (mask-byte2 m) at w3.if-mask-ne0-else-mask-ne0.is in
-              rw (w1.value-is, w2.value-is, w3.value-is) (below2 m (omega (h16, div-one m)) (omega h16), λ h. hb2 (omega h))
-            | inr w3 ↦
-              let hb2 : byte_of m 2 * 65536 ≡ 0 = rw (mask-byte2 m) at w3.if-mask-ne0-else-mask-ne0.is in
-              rw (w1.value-is, w2.value-is, w3.value-is) (below3 m (omega (h16, div-one m)) (omega h16) (omega hb2), λ h. h32 (omega (h16, hb2, h)))
-          ]
-      ]
-    | inr w1 ↦
-      let h32 : m % 2 ^ 32 ≡ 0 = rw (mask-lo32 m) at w1.if-mask-ne0.is in
-      elim w1.if-mask-ne0-else-mask-ne0-2.branch [
-        | inl w2 ↦
-          let hmid : (m / 2 ^ 32 % 65536) * 2 ^ 32 ≢ 0 = rw (mask-mid16 m) at w2.if-mask-ne0-else-mask-ne0-2.is in
-          elim w2.if-mask-ne0-then-mask-ne0-3.branch [
-            | inl w3 ↦
-              let hb4 : byte_of m 4 * 2 ^ 32 ≢ 0 = rw (mask-byte4 m) at w3.if-mask-ne0-then-mask-ne0-3.is in
-              rw (w1.value-is, w2.value-is, w3.value-is)
-                (below4 m (omega (h32, div-one m)) (omega h32) (omega h32) (omega h32), λ h. hb4 (omega h))
-            | inr w3 ↦
-              let hb4 : byte_of m 4 * 2 ^ 32 ≡ 0 = rw (mask-byte4 m) at w3.if-mask-ne0-then-mask-ne0-3.is in
-              rw (w1.value-is, w2.value-is, w3.value-is)
-                (below5 m (omega (h32, div-one m)) (omega h32) (omega h32) (omega h32) (omega hb4), λ h. hmid (omega (hb4, h)))
-          ]
-        | inr w2 ↦
-          let hmid : (m / 2 ^ 32 % 65536) * 2 ^ 32 ≡ 0 = rw (mask-mid16 m) at w2.if-mask-ne0-else-mask-ne0-2.is in
-          elim w2.if-mask-ne0-else-mask-ne0-3.branch [
-            | inl w3 ↦
-              let hb6 : byte_of m 6 * 2 ^ 48 ≢ 0 = rw (mask-byte6 m) at w3.if-mask-ne0-else-mask-ne0-3.is in
-              rw (w1.value-is, w2.value-is, w3.value-is)
-                (below6 m (omega (h32, div-one m)) (omega h32) (omega h32) (omega h32) (omega hmid) (omega hmid), λ h. hb6 (omega h))
-            | inr w3 ↦
-              let hb6 : byte_of m 6 * 2 ^ 48 ≡ 0 = rw (mask-byte6 m) at w3.if-mask-ne0-else-mask-ne0-3.is in
-              rw (w1.value-is, w2.value-is, w3.value-is)
-                (below7 m (omega (h32, div-one m)) (omega h32) (omega h32) (omega h32) (omega hmid) (omega hmid) (omega hb6),
-                 λ h. hne (omega (hm, h32, hmid, hb6, h)))
-          ]
-      ]
+  elim known.if-mask-eq0.branch [
+    | inl way ↦ absurd (hne way.if-mask-eq0.is)
+    | inr way ↦
+      let htz = way.trailing_zeros.ensures.value in
+      let h1 = htz.below_one omega in
+      rw way.value-is
+        ( λ j hj. byte_of-zero-of-tz known.args.mask way.trailing_zeros.result j htz.zeros omega
+        , byte_of-nonzero-of-tz known.args.mask way.trailing_zeros.result h1.1
+        )
   ]
 
 -- ---- Generic SWAR loop step & hit helpers
@@ -571,10 +530,10 @@ stops_at_eof :
   stops_at pred xs pos
 stops_at_eof pred xs pos h b hget = absurd (grind (h, hget, get_elem?-eq-none))
 
--- ---- Goal proofs for `skip_ws`, `skip_plain_string`, `skip_plain_unescape`
+-- ---- Goal proofs for `skip_ws_swar`, `skip_ws`, `skip_plain_string`, `skip_plain_unescape`, `skip_digits_swar`
 
-pub swar-skip_ws-returns-then-bad-ne0-clause-twin {𝓁} : swar-skip_ws-returns-then-bad-ne0-clause-twin-goal {𝓁}
-swar-skip_ws-returns-then-bad-ne0-clause-twin known =
+pub swar-skip_ws_swar-returns-then-bad-ne0-clause-twin {𝓁} : swar-skip_ws_swar-returns-then-bad-ne0-clause-twin-goal {𝓁}
+swar-skip_ws_swar-returns-then-bad-ne0-clause-twin known =
   let hfn = known.first_hi_byte.ensures.first_nonzero known.if-bad-ne0.is in
   swar_chunk_hit is_ws_byte known.args.input.now known.args.pos known.loop-len.pos
     known.load_u64_le-w.result known.non_ws_lanes-bad.result known.first_hi_byte.result
@@ -586,8 +545,8 @@ swar-skip_ws-returns-then-bad-ne0-clause-twin known =
     known.non_ws_lanes-bad.ensures.lanes
     hfn.0 hfn.1
 
-pub swar-skip_ws-loop-len-preserved {𝓁} : swar-skip_ws-loop-len-preserved-goal {𝓁}
-swar-skip_ws-loop-len-preserved known =
+pub swar-skip_ws_swar-loop-len-preserved {𝓁} : swar-skip_ws_swar-loop-len-preserved-goal {𝓁}
+swar-skip_ws_swar-loop-len-preserved known =
   ( omega (known.pos.is, known.loop-len.invariant.0)
   , omega (known.pos.is, known.loop-len-test.is, known.loop-len.invariant.1)
   , rw known.pos.is
@@ -601,8 +560,8 @@ swar-skip_ws-loop-len-preserved known =
         known.if-bad-ne0.is)
   )
 
-pub swar-skip_ws-returns-clause-twin {𝓁} : swar-skip_ws-returns-clause-twin-goal {𝓁}
-swar-skip_ws-returns-clause-twin known =
+pub swar-skip_ws_swar-returns-clause-twin {𝓁} : swar-skip_ws_swar-returns-clause-twin-goal {𝓁}
+swar-skip_ws_swar-returns-clause-twin known =
   ( known.loop-pos.invariant.0
   , omega (known.loop-pos.invariant.1, known.len-len.ensures.value)
   , known.loop-pos.invariant.2
@@ -611,6 +570,47 @@ swar-skip_ws-returns-clause-twin known =
       | inr way ↦ λ b hget. grind (hget, way.element-input.is, way.is_ws.ensures.spec, way.if-is_ws.is)
     ]
   )
+
+pub swar-skip_ws-returns-then-pos-len-clause-twin {𝓁} : swar-skip_ws-returns-then-pos-len-clause-twin-goal {𝓁}
+swar-skip_ws-returns-then-pos-len-clause-twin known =
+  ( omega
+  , known.requires.pos_le
+  , λ i b hlo hhi _. absurd omega
+  , stops_at_eof is_ws_byte known.args.input.now known.args.pos (omega (known.if-pos-len.is, known.len-len.ensures.value))
+  )
+
+pub swar-skip_ws-returns-then-pos-len-clause-scalar_eq {𝓁} : swar-skip_ws-returns-then-pos-len-clause-scalar_eq-goal {𝓁}
+swar-skip_ws-returns-then-pos-len-clause-scalar_eq known =
+  scan_twin_eq_scalar is_ws_byte known.args.input.now known.args.pos _ (swar-skip_ws-returns-then-pos-len-clause-twin known)
+
+pub swar-skip_ws-returns-then-b-gt32-clause-twin {𝓁} : swar-skip_ws-returns-then-b-gt32-clause-twin-goal {𝓁}
+swar-skip_ws-returns-then-b-gt32-clause-twin known =
+  ( omega
+  , known.requires.pos_le
+  , λ i b hlo hhi _. absurd omega
+  , λ b hget. grind (hget, known.element-input.is, known.if-b-gt32.is)
+  )
+
+pub swar-skip_ws-returns-then-b-gt32-clause-scalar_eq {𝓁} : swar-skip_ws-returns-then-b-gt32-clause-scalar_eq-goal {𝓁}
+swar-skip_ws-returns-then-b-gt32-clause-scalar_eq known =
+  scan_twin_eq_scalar is_ws_byte known.args.input.now known.args.pos _ (swar-skip_ws-returns-then-b-gt32-clause-twin known)
+
+pub swar-skip_ws-returns-then-input-gt32-clause-twin {𝓁} : swar-skip_ws-returns-then-input-gt32-clause-twin-goal {𝓁}
+swar-skip_ws-returns-then-input-gt32-clause-twin known =
+  ( omega known.p1.is
+  , omega (known.p1.is, known.if-pos-len.is, known.len-len.ensures.value)
+  , λ i b hlo hhi hget.
+      let hi : i ≡ known.args.pos = omega (hlo, hhi, known.p1.is) in
+      grind (hi, hget, known.element-input.is, known.if-b-eq32.is)
+  , elim known.after-if-p1-len-then-b-eq32.branch [
+      | inl w ↦ stops_at_eof is_ws_byte known.args.input.now known.p1.result (omega (w.if-p1-len.is, known.len-len.ensures.value))
+      | inr w ↦ λ b hget. grind (hget, w.element-input-2.is, w.if-input-gt32.is)
+    ]
+  )
+
+pub swar-skip_ws-returns-then-input-gt32-clause-scalar_eq {𝓁} : swar-skip_ws-returns-then-input-gt32-clause-scalar_eq-goal {𝓁}
+swar-skip_ws-returns-then-input-gt32-clause-scalar_eq known =
+  scan_twin_eq_scalar is_ws_byte known.args.input.now known.args.pos _ (swar-skip_ws-returns-then-input-gt32-clause-twin known)
 
 pub swar-skip_plain_string-returns-then-spec-ne0-clause-twin {𝓁} : swar-skip_plain_string-returns-then-spec-ne0-clause-twin-goal {𝓁}
 swar-skip_plain_string-returns-then-spec-ne0-clause-twin known =
@@ -669,13 +669,13 @@ swar-skip_plain_unescape-returns-clause-twin known =
   , stops_at_eof is_plain_unesc_byte known.args.input.now known.loop-pos.pos (omega (known.loop-pos-test.is, known.len-len.ensures.value))
   )
 
-pub swar-skip_ws-returns-then-bad-ne0-clause-scalar_eq {𝓁} : swar-skip_ws-returns-then-bad-ne0-clause-scalar_eq-goal {𝓁}
-swar-skip_ws-returns-then-bad-ne0-clause-scalar_eq known =
-  scan_twin_eq_scalar is_ws_byte known.args.input.now known.args.pos _ (swar-skip_ws-returns-then-bad-ne0-clause-twin known)
+pub swar-skip_ws_swar-returns-then-bad-ne0-clause-scalar_eq {𝓁} : swar-skip_ws_swar-returns-then-bad-ne0-clause-scalar_eq-goal {𝓁}
+swar-skip_ws_swar-returns-then-bad-ne0-clause-scalar_eq known =
+  scan_twin_eq_scalar is_ws_byte known.args.input.now known.args.pos _ (swar-skip_ws_swar-returns-then-bad-ne0-clause-twin known)
 
-pub swar-skip_ws-returns-clause-scalar_eq {𝓁} : swar-skip_ws-returns-clause-scalar_eq-goal {𝓁}
-swar-skip_ws-returns-clause-scalar_eq known =
-  scan_twin_eq_scalar is_ws_byte known.args.input.now known.args.pos _ (swar-skip_ws-returns-clause-twin known)
+pub swar-skip_ws_swar-returns-clause-scalar_eq {𝓁} : swar-skip_ws_swar-returns-clause-scalar_eq-goal {𝓁}
+swar-skip_ws_swar-returns-clause-scalar_eq known =
+  scan_twin_eq_scalar is_ws_byte known.args.input.now known.args.pos _ (swar-skip_ws_swar-returns-clause-twin known)
 
 pub swar-skip_plain_string-returns-then-spec-ne0-clause-scalar_eq {𝓁} : swar-skip_plain_string-returns-then-spec-ne0-clause-scalar_eq-goal {𝓁}
 swar-skip_plain_string-returns-then-spec-ne0-clause-scalar_eq known =
@@ -725,3 +725,50 @@ swar-skip_plain_unescape-returns-then-b-eq92-clause-scalar_eq known =
 pub swar-skip_plain_unescape-returns-clause-scalar_eq {𝓁} : swar-skip_plain_unescape-returns-clause-scalar_eq-goal {𝓁}
 swar-skip_plain_unescape-returns-clause-scalar_eq known =
   scan_twin_eq_scalar is_plain_unesc_byte known.args.input.now known.args.pos _ (swar-skip_plain_unescape-returns-clause-twin known)
+
+pub swar-skip_digits_swar-returns-then-bad-ne0-clause-twin {𝓁} : swar-skip_digits_swar-returns-then-bad-ne0-clause-twin-goal {𝓁}
+swar-skip_digits_swar-returns-then-bad-ne0-clause-twin known =
+  let hfn = known.first_hi_byte.ensures.first_nonzero known.if-bad-ne0.is in
+  swar_chunk_hit is_digit_byte known.args.input.now known.args.pos known.loop-len.pos
+    known.load_u64_le-w.result known.non_digit_lanes-bad.result known.first_hi_byte.result
+    known.loop-len.invariant.0
+    (omega (known.loop-len-test.is, known.len-len.ensures.value, known.loop-len.invariant.1))
+    known.first_hi_byte.ensures.bounded
+    known.loop-len.invariant.2
+    known.load_u64_le-w.ensures.lanes
+    known.non_digit_lanes-bad.ensures.lanes
+    hfn.0 hfn.1
+
+pub swar-skip_digits_swar-loop-len-preserved {𝓁} : swar-skip_digits_swar-loop-len-preserved-goal {𝓁}
+swar-skip_digits_swar-loop-len-preserved known =
+  ( omega (known.pos.is, known.loop-len.invariant.0)
+  , omega (known.pos.is, known.loop-len-test.is, known.loop-len.invariant.1)
+  , rw known.pos.is
+      (swar_chunk_all is_digit_byte known.args.input.now known.args.pos known.loop-len.pos
+        known.load_u64_le-w.result known.non_digit_lanes-bad.result
+        known.loop-len.invariant.0
+        (omega (known.loop-len-test.is, known.len-len.ensures.value, known.loop-len.invariant.1))
+        known.loop-len.invariant.2
+        known.load_u64_le-w.ensures.lanes
+        known.non_digit_lanes-bad.ensures.lanes
+        known.if-bad-ne0.is)
+  )
+
+pub swar-skip_digits_swar-returns-clause-twin {𝓁} : swar-skip_digits_swar-returns-clause-twin-goal {𝓁}
+swar-skip_digits_swar-returns-clause-twin known =
+  ( known.loop-pos.invariant.0
+  , omega (known.loop-pos.invariant.1, known.len-len.ensures.value)
+  , known.loop-pos.invariant.2
+  , elim known.not-then-pos-len.branch [
+      | inl way ↦ stops_at_eof is_digit_byte known.args.input.now known.loop-pos.pos (omega (way.if-pos-len.is, known.len-len.ensures.value))
+      | inr way ↦ λ b hget. grind (hget, way.element-input.is, way.is_digit_swar.ensures.spec, way.if-is_digit_swar.is)
+    ]
+  )
+
+pub swar-skip_digits_swar-returns-then-bad-ne0-clause-scalar_eq {𝓁} : swar-skip_digits_swar-returns-then-bad-ne0-clause-scalar_eq-goal {𝓁}
+swar-skip_digits_swar-returns-then-bad-ne0-clause-scalar_eq known =
+  scan_twin_eq_scalar is_digit_byte known.args.input.now known.args.pos _ (swar-skip_digits_swar-returns-then-bad-ne0-clause-twin known)
+
+pub swar-skip_digits_swar-returns-clause-scalar_eq {𝓁} : swar-skip_digits_swar-returns-clause-scalar_eq-goal {𝓁}
+swar-skip_digits_swar-returns-clause-scalar_eq known =
+  scan_twin_eq_scalar is_digit_byte known.args.input.now known.args.pos _ (swar-skip_digits_swar-returns-clause-twin known)

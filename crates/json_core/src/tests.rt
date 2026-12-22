@@ -8,8 +8,9 @@ use crate::types::{
     TAG_OBJECT_END, TAG_OBJECT_START, TAG_STRING, TAG_TRUE, Tape,
 };
 use crate::{
-    error_message, format_compact, format_node_compact, format_pretty, parse, parse_with_limits,
-    query_path, query_pointer, tape_stats, unescape_string, validate, validate_with_limits,
+    error_message, format_compact, format_node_compact, format_pretty, parse, parse_f64, parse_i64,
+    parse_u64, parse_with_limits, query_path, query_pointer, tape_stats, unescape_string, validate,
+    validate_with_limits,
 };
 
 fn eq_slice(a: &[u8], b: &[u8]) -> bool {
@@ -470,4 +471,261 @@ fn roundtrip_exact_parse_limits() {
         Err(_) => panic!(),
     };
     assert_tapes_equivalent(src, &t1, out.as_slice(), &t2);
+}
+
+fn assert_u64_ok(raw: &[u8], expected: u64) {
+    match parse_u64(raw) {
+        Ok(v) => assert!(v == expected),
+        Err(_) => panic!(),
+    }
+}
+
+fn assert_u64_err(raw: &[u8]) {
+    match parse_u64(raw) {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_INVALID_NUMBER),
+    }
+}
+
+fn assert_i64_ok(raw: &[u8], expected: i64) {
+    match parse_i64(raw) {
+        Ok(v) => assert!(v == expected),
+        Err(_) => panic!(),
+    }
+}
+
+fn assert_i64_err(raw: &[u8]) {
+    match parse_i64(raw) {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_INVALID_NUMBER),
+    }
+}
+
+fn assert_f64_bits(raw: &[u8], expected_bits: u64) {
+    match parse_f64(raw) {
+        Ok(v) => {
+            assert!(v.is_finite());
+            assert!(v.to_bits() == expected_bits);
+        }
+        Err(_) => panic!(),
+    }
+}
+
+fn assert_f64_err(raw: &[u8]) {
+    match parse_f64(raw) {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_INVALID_NUMBER),
+    }
+}
+
+#[test]
+fn swar_digit_scanner_lengths_and_boundaries() {
+    // Exercise 0..=40 digit runs in integer, fraction, and exponent across 8-byte SWAR boundaries.
+    let mut len: usize = 1;
+    while len <= 40 {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.push(b'[');
+        buf.push(b'-');
+        buf.push(b'1');
+        let mut k: usize = 1;
+        while k < len {
+            buf.push(b'0' + ((k % 10) as u8));
+            k += 1;
+        }
+        buf.push(b'.');
+        let mut f: usize = 0;
+        while f < len {
+            buf.push(b'9' - ((f % 10) as u8));
+            f += 1;
+        }
+        buf.push(b'e');
+        buf.push(b'+');
+        let mut e: usize = 0;
+        while e < len {
+            buf.push(b'0' + (((e + 3) % 10) as u8));
+            e += 1;
+        }
+        buf.push(b']');
+        assert!(validate(buf.as_slice()).is_ok());
+        let tape = must_parse(buf.as_slice());
+        assert!(tape.nodes.len() == 3);
+        assert!(tape.nodes[1].tag == TAG_NUMBER);
+        assert!(tape.nodes[1].flags == FLAG_IS_FLOAT);
+        assert!(tape.nodes[1].start == 1 && tape.nodes[1].end == buf.len() - 1);
+        len += 1;
+    }
+
+    // ASCII boundary bytes adjacent to '0' (0x30) and '9' (0x39), plus high-bit digit-like 0xB0.
+    assert_err_code(validate(b"12345678/"), ERR_TRAILING_DATA);
+    assert_err_code(validate(b"12345678:"), ERR_TRAILING_DATA);
+    assert_err_code(validate(b"12345678\xB0"), ERR_TRAILING_DATA);
+    assert_err_code(validate(b"12345678\xFF"), ERR_TRAILING_DATA);
+}
+
+#[test]
+fn parse_u64_exact_and_rejections() {
+    assert_u64_ok(b"0", 0);
+    assert_u64_ok(b"1", 1);
+    assert_u64_ok(b"9", 9);
+    assert_u64_ok(b"42", 42);
+    assert_u64_ok(b"9007199254740992", 9_007_199_254_740_992);
+    assert_u64_ok(b"9223372036854775807", 9_223_372_036_854_775_807);
+    assert_u64_ok(b"9223372036854775808", 9_223_372_036_854_775_808);
+    assert_u64_ok(b"18446744073709551614", 18_446_744_073_709_551_614);
+    assert_u64_ok(b"18446744073709551615", u64::MAX);
+
+    // Overflow (> u64::MAX)
+    assert_u64_err(b"18446744073709551616");
+    assert_u64_err(b"18446744073709551619");
+    assert_u64_err(b"18446744073709551620");
+    assert_u64_err(b"99999999999999999999");
+
+    // Syntax rejections
+    assert_u64_err(b"");
+    assert_u64_err(b"-0");
+    assert_u64_err(b"-1");
+    assert_u64_err(b"+1");
+    assert_u64_err(b"00");
+    assert_u64_err(b"01");
+    assert_u64_err(b"1.0");
+    assert_u64_err(b"1e2");
+    assert_u64_err(b"123 ");
+    assert_u64_err(b" 123");
+    assert_u64_err(b"12a3");
+    assert_u64_err(b"NaN");
+    assert_u64_err(b"Infinity");
+}
+
+#[test]
+fn parse_i64_exact_and_rejections() {
+    assert_i64_ok(b"0", 0);
+    assert_i64_ok(b"-0", 0);
+    assert_i64_ok(b"1", 1);
+    assert_i64_ok(b"-1", -1);
+    assert_i64_ok(b"9223372036854775807", i64::MAX);
+    assert_i64_ok(b"-9223372036854775807", -9_223_372_036_854_775_807);
+    assert_i64_ok(b"-9223372036854775808", i64::MIN);
+
+    // Overflow (< i64::MIN or > i64::MAX)
+    assert_i64_err(b"9223372036854775808");
+    assert_i64_err(b"18446744073709551615");
+    assert_i64_err(b"18446744073709551616");
+    assert_i64_err(b"-9223372036854775809");
+    assert_i64_err(b"-18446744073709551615");
+    assert_i64_err(b"-18446744073709551616");
+    assert_i64_err(b"-99999999999999999999");
+
+    // Syntax rejections
+    assert_i64_err(b"");
+    assert_i64_err(b"-");
+    assert_i64_err(b"--1");
+    assert_i64_err(b"+1");
+    assert_i64_err(b"01");
+    assert_i64_err(b"-01");
+    assert_i64_err(b"-00");
+    assert_i64_err(b"1.");
+    assert_i64_err(b".5");
+    assert_i64_err(b"1e0");
+    assert_i64_err(b"123 ");
+    assert_i64_err(b"NaN");
+    assert_i64_err(b"Infinity");
+}
+
+#[test]
+fn parse_f64_zeros_and_normals() {
+    // Zeros & signed zero preservation
+    assert_f64_bits(b"0", 0x0000_0000_0000_0000);
+    assert_f64_bits(b"-0", 0x8000_0000_0000_0000);
+    assert_f64_bits(b"0.0", 0x0000_0000_0000_0000);
+    assert_f64_bits(b"-0.0", 0x8000_0000_0000_0000);
+    assert_f64_bits(b"-0e100", 0x8000_0000_0000_0000);
+    assert_f64_bits(b"0e999999", 0x0000_0000_0000_0000);
+
+    // Classic decimals & canada.json coordinates
+    assert_f64_bits(b"1", 0x3FF0_0000_0000_0000);
+    assert_f64_bits(b"-1", 0xBFF0_0000_0000_0000);
+    assert_f64_bits(b"0.1", 0x3FB9_9999_9999_999A);
+    assert_f64_bits(b"0.2", 0x3FC9_9999_9999_999A);
+    assert_f64_bits(b"0.3", 0x3FD3_3333_3333_3333);
+    assert_f64_bits(b"-113.49092670000001", 0xC05C_5F6B_57D2_4EEE);
+    assert_f64_bits(b"53.544389", 0x404A_C5AE_89EB_A6AD);
+    assert_f64_bits(b"-65.613616999999977", 0xC050_6745_803C_D140);
+    assert_f64_bits(b"43.420273000000009", 0x4045_B5CB_8173_3228);
+}
+
+#[test]
+fn parse_f64_subnormals_and_extremes() {
+    // Subnormal, min normal, max finite, and boundary underflow
+    assert_f64_bits(b"5e-324", 0x0000_0000_0000_0001);
+    assert_f64_bits(b"-5e-324", 0x8000_0000_0000_0001);
+    assert_f64_bits(b"2.4703282292062327e-324", 0x0000_0000_0000_0000);
+    assert_f64_bits(b"2.4703282292062328e-324", 0x0000_0000_0000_0001);
+    assert_f64_bits(b"2.2250738585072009e-308", 0x000F_FFFF_FFFF_FFFF);
+    assert_f64_bits(b"2.225073858507201e-308", 0x000F_FFFF_FFFF_FFFF);
+    assert_f64_bits(b"2.2250738585072012e-308", 0x0010_0000_0000_0000);
+    assert_f64_bits(b"2.2250738585072014e-308", 0x0010_0000_0000_0000);
+    assert_f64_bits(b"1.7976931348623157e308", 0x7FEF_FFFF_FFFF_FFFF);
+    assert_f64_bits(b"-1.7976931348623157e308", 0xFFEF_FFFF_FFFF_FFFF);
+    assert_f64_bits(b"1e-325", 0x0000_0000_0000_0000);
+    assert_f64_bits(b"-1e-325", 0x8000_0000_0000_0000);
+}
+
+#[test]
+fn parse_f64_halfway_ties_and_long_fallback() {
+    // Exact halfway round-to-nearest-even ties (both fast path and BigUint fallback)
+    assert_f64_bits(b"1.0000000000000001", 0x3FF0_0000_0000_0000);
+    assert_f64_bits(b"1.0000000000000002", 0x3FF0_0000_0000_0001);
+    assert_f64_bits(b"9007199254740992", 0x4340_0000_0000_0000);
+    assert_f64_bits(b"9007199254740993", 0x4340_0000_0000_0000);
+    assert_f64_bits(b"9007199254740994", 0x4340_0000_0000_0001);
+    assert_f64_bits(b"9007199254740995", 0x4340_0000_0000_0002);
+    assert_f64_bits(
+        b"1.00000000000000011102230246251565404236316680908203125",
+        0x3FF0_0000_0000_0000,
+    );
+    assert_f64_bits(
+        b"1.000000000000000111022302462515654042363166809082031251",
+        0x3FF0_0000_0000_0001,
+    );
+
+    // Very long (> 770 digits) sticky-digit test: 1.0 + 2^-53 + 10^-800 -> rounds up
+    let mut long_tie: Vec<u8> = Vec::new();
+    long_tie.extend_from_slice(b"1.00000000000000011102230246251565404236316680908203125");
+    let mut z: usize = 0;
+    while z < 750 {
+        long_tie.push(b'0');
+        z += 1;
+    }
+    long_tie.push(b'1');
+    assert_f64_bits(long_tie.as_slice(), 0x3FF0_0000_0000_0001);
+}
+
+#[test]
+fn parse_f64_overflow_and_syntax_rejections() {
+    // Overflow to +-Inf -> Err(ERR_INVALID_NUMBER)
+    assert_f64_err(b"1e309");
+    assert_f64_err(b"-1e309");
+    assert_f64_err(b"1.7976931348623159e308");
+    assert_f64_err(b"-1.7976931348623159e308");
+    // Exact overflow midpoint is 1.797693134862315807937289714053034...e308
+    assert_f64_bits(b"1.797693134862315807937289714053e308", 0x7FEF_FFFF_FFFF_FFFF);
+    assert_f64_err(b"1.797693134862315807937289714054e308");
+
+    // Strict RFC 8259 syntax rejections
+    assert_f64_err(b"");
+    assert_f64_err(b"01");
+    assert_f64_err(b"-01");
+    assert_f64_err(b"+1");
+    assert_f64_err(b"1.");
+    assert_f64_err(b".5");
+    assert_f64_err(b"-.5");
+    assert_f64_err(b"1e");
+    assert_f64_err(b"1e+");
+    assert_f64_err(b"1E-");
+    assert_f64_err(b"-");
+    assert_f64_err(b"NaN");
+    assert_f64_err(b"Infinity");
+    assert_f64_err(b"-Infinity");
+    assert_f64_err(b"123 ");
+    assert_f64_err(b" 123");
 }

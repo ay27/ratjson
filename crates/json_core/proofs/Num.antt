@@ -1,0 +1,385 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Num ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.json_core.crate.needs use
+    num-parse_i64-returns-in-Err-clause-exact-goal,
+    num-parse_i64-returns-then-mag-eq9223372036854775808-clause-exact-goal,
+    num-parse_i64-returns-then-mag-gt9223372036854775808-clause-exact-goal,
+    num-parse_i64-returns-then-raw-eq45-clause-exact-goal,
+    num-parse_u64-loop-i-init-goal,
+    num-parse_u64-loop-i-preserved-goal,
+    num-parse_u64-returns-clause-exact-goal,
+    num-parse_u64-returns-then-b-gt57-clause-exact-goal,
+    num-parse_u64-returns-then-d-gt5-clause-exact-goal,
+    num-parse_u64-returns-then-len-eq1-clause-exact-goal,
+    num-scan_exp_digits-returns-clause-scalar_eq-goal,
+    num-scan_exp_digits-returns-clause-twin-goal,
+    num-scan_f64_parts-returns-clause-syntax_ok-goal,
+    num-scan_frac_digits-returns-clause-scalar_eq-goal,
+    num-scan_frac_digits-returns-clause-twin-goal,
+    num-scan_int_digits-returns-clause-scalar_eq-goal,
+    num-scan_int_digits-returns-clause-twin-goal
+from Rattle.json_core.crate.proofs.Swar use scan_twin_eq_scalar
+from Rattle.json_core.specs.Num use
+    I64_MAX_INT, I64_MIN_INT, U64_MAX_NAT, all_digits, dec_val, dec_val_acc, parse_i64_spec,
+    parse_u64_spec, signed_dec_val, valid_int_bytes, valid_rfc8259_number, valid_uint_bytes
+from Rattle.json_core.specs.Parser use
+    spec_scan_number, spec_scan_number_exp, spec_scan_number_frac
+from Rattle.json_core.specs.Swar use all_satisfy, is_digit_byte, scan_while
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, leb,
+    length, ltb, not, pos, refl, true, ℕ, ℤ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌^◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- General list & base-10 arithmetic lemmas
+
+list_cons_of_get0 :
+  (xs : List ℕ) (b : ℕ) → get_elem? xs 0 ≡ Some b → xs ≡ b ∷ drop 1 xs
+list_cons_of_get0 [] b h = absurd (grind h)
+list_cons_of_get0 (x ∷ rest) b h = grind h
+
+list_nil_of_len0 : (xs : List ℕ) → length xs ≡ 0 → xs ≡ []
+list_nil_of_len0 [] _ = refl
+list_nil_of_len0 (_ ∷ _) h = absurd omega
+
+drop_cons_of_get :
+  (xs : List ℕ) (i b : ℕ) → get_elem? xs i ≡ Some b → drop i xs ≡ b ∷ drop (suc i) xs
+drop_cons_of_get [] zero b h = absurd (grind h)
+drop_cons_of_get [] (suc i) b h = absurd (grind h)
+drop_cons_of_get (x ∷ rest) zero b h = grind h
+drop_cons_of_get (x ∷ rest) (suc i) b h = drop_cons_of_get rest i b h
+
+drop_all : (xs : List ℕ) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
+drop_all [] zero _ = refl
+drop_all [] (suc _) _ = refl
+drop_all (_ ∷ _) zero h = absurd omega
+drop_all (_ ∷ rest) (suc i) h = drop_all rest i omega
+
+get_elem?-drop1 :
+  (xs : List ℕ) (i b : ℕ) → 1 ≤ i → get_elem? xs i ≡ Some b → get_elem? (drop 1 xs) (i - 1) ≡ Some b
+get_elem?-drop1 [] _ _ _ h = absurd (grind h)
+get_elem?-drop1 (_ ∷ _) zero _ h1 _ = absurd omega
+get_elem?-drop1 (_ ∷ rest) (suc k) b _ h = grind h
+
+all_digits_of_all_satisfy :
+  (xs : List ℕ) (k : ℕ) →
+  all_satisfy is_digit_byte xs k (length xs) →
+  all_digits (drop k xs) ≡ true
+unfolding all_digits
+all_digits_of_all_satisfy [] zero _ = refl
+all_digits_of_all_satisfy [] (suc _) _ = refl
+all_digits_of_all_satisfy (b ∷ rest) zero h =
+  let hb : is_digit_byte b ≡ true = h 0 b omega omega refl in
+  let hrest : all_digits rest ≡ true =
+    all_digits_of_all_satisfy rest 0 (λ i x hlo hhi hget. h (suc i) x omega omega hget) in
+  grind (hb, hrest)
+all_digits_of_all_satisfy (b ∷ rest) (suc k) h =
+  all_digits_of_all_satisfy rest k (λ i x hlo hhi hget. h (suc i) x omega omega hget)
+
+all_digits_false_of_bad :
+  (xs : List ℕ) (i b : ℕ) →
+  get_elem? xs i ≡ Some b →
+  is_digit_byte b ≡ false →
+  all_digits xs ≡ false
+unfolding all_digits
+all_digits_false_of_bad [] _ _ h _ = absurd (grind h)
+all_digits_false_of_bad (x ∷ rest) zero b h hbad = grind (h, hbad)
+all_digits_false_of_bad (x ∷ rest) (suc i) b h hbad =
+  let hr = all_digits_false_of_bad rest i b h hbad in
+  grind hr
+
+dec_val_acc_ge : (xs : List ℕ) (acc : ℕ) → acc ≤ dec_val_acc xs acc
+unfolding dec_val_acc
+dec_val_acc_ge [] acc = omega
+dec_val_acc_ge (b ∷ rest) acc = omega (dec_val_acc_ge rest (acc * 10 + (b - 48)))
+
+-- Textbook positional polynomial equivalence: `dec_val_acc xs acc == acc * 10^|xs| + dec_val xs`.
+pub dec_val_acc_positional :
+  (xs : List ℕ) (acc : ℕ) → dec_val_acc xs acc ≡ acc * 10 ^ length xs + dec_val xs
+unfolding dec_val_acc
+dec_val_acc_positional [] acc = omega
+dec_val_acc_positional (b ∷ rest) acc =
+  let d = b - 48 in
+  let ih1 = dec_val_acc_positional rest (acc * 10 + d) in
+  let ih2 = dec_val_acc_positional rest d in
+  grind (ih1, ih2)
+
+-- ---- Goal proofs for `parse_u64`
+
+pub num-parse_u64-returns-then-len-eq1-clause-exact {𝓁} :
+  num-parse_u64-returns-then-len-eq1-clause-exact-goal {𝓁}
+unfolding dec_val_acc
+num-parse_u64-returns-then-len-eq1-clause-exact known =
+  let hcons : known.args.raw.now ≡ 48 ∷ drop 1 known.args.raw.now =
+    list_cons_of_get0 known.args.raw.now 48 (grind (known.element-raw.is, known.if-first-eq48.is)) in
+  let hnil : drop 1 known.args.raw.now ≡ [] =
+    list_nil_of_len0 (drop 1 known.args.raw.now) (omega (ap length hcons, known.len-len.ensures.value, known.if-len-eq1.is)) in
+  let hraw : known.args.raw.now ≡ [ 48 ] = hcons ∙ ap (λ t. 48 ∷ t) hnil in
+  rw hraw (refl, refl)
+
+pub num-parse_u64-loop-i-init {𝓁} : num-parse_u64-loop-i-init-goal {𝓁}
+unfolding dec_val_acc
+num-parse_u64-loop-i-init known =
+  let hcons : known.args.raw.now ≡ known.element-raw.value ∷ drop 1 known.args.raw.now =
+    list_cons_of_get0 known.args.raw.now known.element-raw.value known.element-raw.is in
+  let hval : dec_val_acc (drop 1 known.args.raw.now) known.acc.result ≡ dec_val known.args.raw.now =
+    sym (ap dec_val hcons ∙ ap (λ a. dec_val_acc (drop 1 known.args.raw.now) a) (omega known.acc.is)) in
+  ( omega
+  , omega (known.if-len-eq0.is, known.len-len.ensures.value)
+  , λ i b hlo hhi _. absurd omega
+  , hval
+  )
+
+pub num-parse_u64-returns-then-b-gt57-clause-exact {𝓁} :
+  num-parse_u64-returns-then-b-gt57-clause-exact-goal {𝓁}
+num-parse_u64-returns-then-b-gt57-clause-exact known =
+  let hcons : known.args.raw.now ≡ known.element-raw.value ∷ drop 1 known.args.raw.now =
+    list_cons_of_get0 known.args.raw.now known.element-raw.value known.element-raw.is in
+  let hbad : is_digit_byte known.element-raw-2.value ≡ false =
+    elim known.after-if-b-lt48-2.branch [
+      | inl w ↦ grind (w.if-b-lt48.is)
+      | inr w ↦ grind (w.if-b-gt57.is)
+    ] in
+  let hget1 : get_elem? (drop 1 known.args.raw.now) (known.loop-i.i - 1) ≡ Some known.element-raw-2.value =
+    get_elem?-drop1 known.args.raw.now known.loop-i.i known.element-raw-2.value known.loop-i.invariant.0 known.element-raw-2.is in
+  let hfalse : all_digits (drop 1 known.args.raw.now) ≡ false =
+    all_digits_false_of_bad (drop 1 known.args.raw.now) (known.loop-i.i - 1) known.element-raw-2.value hget1 hbad in
+  ( known.new-then-b-gt57.ensures.fields.0
+  , inl (ap valid_uint_bytes hcons ∙ grind (known.if-first-eq48.is, hfalse))
+  )
+
+pub num-parse_u64-returns-then-d-gt5-clause-exact {𝓁} :
+  num-parse_u64-returns-then-d-gt5-clause-exact-goal {𝓁}
+unfolding dec_val_acc
+num-parse_u64-returns-then-d-gt5-clause-exact known =
+  let hdrop : drop known.loop-i.i known.args.raw.now ≡ known.element-raw-2.value ∷ drop (suc known.loop-i.i) known.args.raw.now =
+    drop_cons_of_get known.args.raw.now known.loop-i.i known.element-raw-2.value known.element-raw-2.is in
+  let hstep : dec_val known.args.raw.now ≡ dec_val_acc (drop (suc known.loop-i.i) known.args.raw.now) (known.loop-i.acc * 10 + known.d.result) =
+    sym known.loop-i.invariant.3
+    ∙ ap (λ xs. dec_val_acc xs known.loop-i.acc) hdrop
+    ∙ ap (λ a. dec_val_acc (drop (suc known.loop-i.i) known.args.raw.now) a) (omega known.d.is) in
+  let hge : known.loop-i.acc * 10 + known.d.result ≤ dec_val known.args.raw.now =
+    rw hstep (dec_val_acc_ge (drop (suc known.loop-i.i) known.args.raw.now) (known.loop-i.acc * 10 + known.d.result)) in
+  let hovf : U64_MAX_NAT < known.loop-i.acc * 10 + known.d.result =
+    elim known.after-if-acc-gt1844674407370955161-2.branch [
+      | inl w ↦ omega (w.if-acc-gt1844674407370955161.is)
+      | inr w ↦ omega (w.if-acc-eq1844674407370955161.is, w.if-d-gt5.is)
+    ] in
+  ( known.new-then-d-gt5.ensures.fields.0
+  , inr (omega (hovf, hge))
+  )
+
+pub num-parse_u64-loop-i-preserved {𝓁} : num-parse_u64-loop-i-preserved-goal {𝓁}
+unfolding dec_val_acc
+num-parse_u64-loop-i-preserved known =
+  let hdrop : drop known.loop-i.i known.args.raw.now ≡ known.element-raw-2.value ∷ drop (suc known.loop-i.i) known.args.raw.now =
+    drop_cons_of_get known.args.raw.now known.loop-i.i known.element-raw-2.value known.element-raw-2.is in
+  let hisuc : known.i.result ≡ suc known.loop-i.i = omega known.i.is in
+  let hval : dec_val_acc (drop known.i.result known.args.raw.now) known.acc-2.result ≡ dec_val known.args.raw.now =
+    ap (λ k. dec_val_acc (drop k known.args.raw.now) known.acc-2.result) hisuc
+    ∙ ap (λ a. dec_val_acc (drop (suc known.loop-i.i) known.args.raw.now) a) (omega (known.acc-2.is, known.d.is))
+    ∙ sym (ap (λ xs. dec_val_acc xs known.loop-i.acc) hdrop)
+    ∙ known.loop-i.invariant.3 in
+  ( omega (known.i.is, known.loop-i.invariant.0)
+  , omega (known.i.is, known.loop-i-test.is)
+  , λ j b hlo hhi hget.
+      let c : (j < known.loop-i.i) ⊎ (j ≡ known.loop-i.i) = omega (known.i.is, hhi) in
+      elim c [
+        | inl lt ↦ known.loop-i.invariant.2 j b hlo lt hget
+        | inr eq ↦ grind (eq, hget, known.element-raw-2.is, known.if-b-lt48.is, known.if-b-gt57.is)
+      ]
+  , hval
+  )
+
+pub num-parse_u64-returns-clause-exact {𝓁} : num-parse_u64-returns-clause-exact-goal {𝓁}
+unfolding dec_val_acc
+num-parse_u64-returns-clause-exact known =
+  let hcons : known.args.raw.now ≡ known.element-raw.value ∷ drop 1 known.args.raw.now =
+    list_cons_of_get0 known.args.raw.now known.element-raw.value known.element-raw.is in
+  let heqlen : known.loop-i.i ≡ length known.args.raw.now =
+    omega (known.loop-i.invariant.1, known.loop-i-test.is, known.len-len.ensures.value) in
+  let hall : all_digits (drop 1 known.args.raw.now) ≡ true =
+    all_digits_of_all_satisfy known.args.raw.now 1 (rw heqlen at known.loop-i.invariant.2) in
+  let hvalid : valid_uint_bytes known.args.raw.now ≡ true =
+    ap valid_uint_bytes hcons ∙ grind (known.if-first-eq48.is, known.if-first-lt49.is, known.if-first-gt57.is, hall) in
+  let hnil : drop known.loop-i.i known.args.raw.now ≡ [] =
+    drop_all known.args.raw.now known.loop-i.i (omega heqlen) in
+  let hval : known.loop-i.acc ≡ dec_val known.args.raw.now =
+    sym (ap (λ xs. dec_val_acc xs known.loop-i.acc) hnil) ∙ known.loop-i.invariant.3 in
+  (hvalid, hval)
+
+-- ---- Goal proofs for `parse_i64`
+
+pub num-parse_i64-returns-in-Err-clause-exact {𝓁} :
+  num-parse_i64-returns-in-Err-clause-exact-goal {𝓁}
+num-parse_i64-returns-in-Err-clause-exact known =
+  let hcons : known.args.raw.now ≡ 45 ∷ drop 1 known.args.raw.now =
+    list_cons_of_get0 known.args.raw.now 45 (grind (known.element-raw.is, known.if-raw-eq45.is)) in
+  let hsub : known.index.result.now ≡ drop 1 known.args.raw.now = known.index.ensures.value in
+  let hu = rw (known.in-Err.is, hsub) at known.parse_u64.ensures.exact in
+  ( grind (known.new-in-Err.ensures.fields.0, hu.0)
+  , elim hu.1 [
+      | inl hbad ↦ inl (ap valid_int_bytes hcons ∙ hbad)
+      | inr hovf ↦ inr (inl (rw (ap signed_dec_val hcons) (grind hovf)))
+    ]
+  )
+
+pub num-parse_i64-returns-then-mag-gt9223372036854775808-clause-exact {𝓁} :
+  num-parse_i64-returns-then-mag-gt9223372036854775808-clause-exact-goal {𝓁}
+num-parse_i64-returns-then-mag-gt9223372036854775808-clause-exact known =
+  let hcons : known.args.raw.now ≡ 45 ∷ drop 1 known.args.raw.now =
+    list_cons_of_get0 known.args.raw.now 45 (grind (known.element-raw.is, known.if-raw-eq45.is)) in
+  let hsub : known.index.result.now ≡ drop 1 known.args.raw.now = known.index.ensures.value in
+  let hu = rw (known.in-Ok.is, hsub) at known.parse_u64.ensures.exact in
+  ( known.new-then-mag-gt9223372036854775808.ensures.fields.0
+  , inr (inl (rw (ap signed_dec_val hcons) (grind (hu.1, known.if-mag-gt9223372036854775808.is))))
+  )
+
+pub num-parse_i64-returns-then-mag-eq9223372036854775808-clause-exact {𝓁} :
+  num-parse_i64-returns-then-mag-eq9223372036854775808-clause-exact-goal {𝓁}
+num-parse_i64-returns-then-mag-eq9223372036854775808-clause-exact known =
+  let hcons : known.args.raw.now ≡ 45 ∷ drop 1 known.args.raw.now =
+    list_cons_of_get0 known.args.raw.now 45 (grind (known.element-raw.is, known.if-raw-eq45.is)) in
+  let hsub : known.index.result.now ≡ drop 1 known.args.raw.now = known.index.ensures.value in
+  let hu = rw (known.in-Ok.is, hsub) at known.parse_u64.ensures.exact in
+  ( ap valid_int_bytes hcons ∙ hu.0
+  , rw (ap signed_dec_val hcons) (grind (hu.1, known.if-mag-eq9223372036854775808.is))
+  )
+
+pub num-parse_i64-returns-then-raw-eq45-clause-exact {𝓁} :
+  num-parse_i64-returns-then-raw-eq45-clause-exact-goal {𝓁}
+num-parse_i64-returns-then-raw-eq45-clause-exact known =
+  let hcons : known.args.raw.now ≡ 45 ∷ drop 1 known.args.raw.now =
+    list_cons_of_get0 known.args.raw.now 45 (grind (known.element-raw.is, known.if-raw-eq45.is)) in
+  let hsub : known.index.result.now ≡ drop 1 known.args.raw.now = known.index.ensures.value in
+  let hu = rw (known.in-Ok.is, hsub) at known.parse_u64.ensures.exact in
+  let hlt : known.in-Ok.field-0 < 9223372036854775808 =
+    omega (known.if-mag-gt9223372036854775808.is, known.if-mag-eq9223372036854775808.is) in
+  let hcs : known.cast_signed-pos_i.result ≡ pos known.in-Ok.field-0 =
+    grind (known.cast_signed-pos_i.ensures.value, hlt) in
+  ( ap valid_int_bytes hcons ∙ hu.0
+  , rw (ap signed_dec_val hcons) (grind (hcs, hu.1))
+  )
+
+-- ---- Goal proofs for `scan_int_digits`, `scan_frac_digits`, `scan_exp_digits`
+
+pub num-scan_int_digits-returns-clause-twin {𝓁} : num-scan_int_digits-returns-clause-twin-goal {𝓁}
+num-scan_int_digits-returns-clause-twin known =
+  ( known.loop-cur.invariant.0
+  , omega (known.loop-cur.invariant.1, known.len-len.ensures.value)
+  , known.loop-cur.invariant.2
+  , elim known.not-then-cur-len.branch [
+      | inl way ↦ λ b hget. absurd (grind (way.if-cur-len.is, known.len-len.ensures.value, hget, get_elem?-eq-none))
+      | inr way ↦ λ b hget. grind (hget, way.element-raw.is, way.is_digit_swar.ensures.spec, way.if-is_digit_swar.is)
+    ]
+  )
+
+pub num-scan_int_digits-returns-clause-scalar_eq {𝓁} :
+  num-scan_int_digits-returns-clause-scalar_eq-goal {𝓁}
+num-scan_int_digits-returns-clause-scalar_eq known =
+  scan_twin_eq_scalar is_digit_byte known.args.raw.now known.args.start _
+    (num-scan_int_digits-returns-clause-twin known)
+
+pub num-scan_frac_digits-returns-clause-twin {𝓁} : num-scan_frac_digits-returns-clause-twin-goal {𝓁}
+num-scan_frac_digits-returns-clause-twin known =
+  ( known.loop-cur.invariant.0
+  , omega (known.loop-cur.invariant.1, known.len-len.ensures.value)
+  , known.loop-cur.invariant.2
+  , elim known.not-then-cur-len.branch [
+      | inl way ↦ λ b hget. absurd (grind (way.if-cur-len.is, known.len-len.ensures.value, hget, get_elem?-eq-none))
+      | inr way ↦ λ b hget. grind (hget, way.element-raw.is, way.is_digit_swar.ensures.spec, way.if-is_digit_swar.is)
+    ]
+  )
+
+pub num-scan_frac_digits-returns-clause-scalar_eq {𝓁} :
+  num-scan_frac_digits-returns-clause-scalar_eq-goal {𝓁}
+num-scan_frac_digits-returns-clause-scalar_eq known =
+  scan_twin_eq_scalar is_digit_byte known.args.raw.now known.args.start _
+    (num-scan_frac_digits-returns-clause-twin known)
+
+pub num-scan_exp_digits-returns-clause-twin {𝓁} : num-scan_exp_digits-returns-clause-twin-goal {𝓁}
+num-scan_exp_digits-returns-clause-twin known =
+  ( known.loop-cur.invariant.0
+  , omega (known.loop-cur.invariant.1, known.len-len.ensures.value)
+  , known.loop-cur.invariant.2
+  , elim known.not-then-cur-len.branch [
+      | inl way ↦ λ b hget. absurd (grind (way.if-cur-len.is, known.len-len.ensures.value, hget, get_elem?-eq-none))
+      | inr way ↦ λ b hget. grind (hget, way.element-raw.is, way.is_digit_swar.ensures.spec, way.if-is_digit_swar.is)
+    ]
+  )
+
+pub num-scan_exp_digits-returns-clause-scalar_eq {𝓁} :
+  num-scan_exp_digits-returns-clause-scalar_eq-goal {𝓁}
+num-scan_exp_digits-returns-clause-scalar_eq known =
+  scan_twin_eq_scalar is_digit_byte known.args.raw.now known.args.start _
+    (num-scan_exp_digits-returns-clause-twin known)
+
+-- ---- Goal proof for `scan_f64_parts` strict RFC 8259 syntax equivalence
+
+pub num-scan_f64_parts-returns-clause-syntax_ok {𝓁} :
+  num-scan_f64_parts-returns-clause-syntax_ok-goal {𝓁}
+num-scan_f64_parts-returns-clause-syntax_ok known p hp =
+  let raw = known.args.raw.now in
+  let len = known.len-len.ensures.value in
+  let c0 = known.if-neg.cur in
+  let hc0 : c0 ≡ cond (eqb (get_or raw 0 0) 45) 1 0 =
+    elim known.if-neg.branch [
+      | inl w ↦ grind (w.cur-is, w.if-neg.is, known.neg.is, known.element-raw.is, get_elem?-eq-get_or)
+      | inr w ↦ grind (w.cur-is, w.if-neg.is, known.neg.is, known.element-raw.is, get_elem?-eq-get_or)
+    ] in
+  let hexp : spec_scan_number_exp raw known.after-if-cur-len-2.cur ≡ Ok known.after-if-cur-len-3.cur =
+    elim known.after-if-cur-len-3.branch [
+      | inl w ↦
+        let he : eqb (get_or raw known.after-if-cur-len-2.cur 0) 101 || eqb (get_or raw known.after-if-cur-len-2.cur 0) 69 ≡ true =
+          elim w.after-if-raw-eq101.branch [
+            | inl w1 ↦ grind (w.if-cur-len-3.is, len, w.element-raw-3.is, w1.if-raw-eq101.is, get_elem?-eq-get_or)
+            | inr w1 ↦ grind (w.if-cur-len-3.is, len, w.element-raw-3.is, w1.if-raw-eq69.is, get_elem?-eq-get_or)
+          ] in
+        let hc2 : w.after-if-cur-len-then-raw-eq69.cur
+                  ≡ cond (ltb (known.after-if-cur-len-2.cur + 1) (length raw)
+                          && (eqb (get_or raw (known.after-if-cur-len-2.cur + 1) 0) 43
+                              || eqb (get_or raw (known.after-if-cur-len-2.cur + 1) 0) 45))
+                         (known.after-if-cur-len-2.cur + 1 + 1)
+                         (known.after-if-cur-len-2.cur + 1) =
+          elim w.after-if-cur-len-then-raw-eq69.branch [
+            | inl ws ↦ elim ws.after-if-raw-eq43.branch [
+                | inl wp ↦ grind (len, w.cur.is, ws.cur-is, ws.cur-2.is, ws.if-cur-len-then-raw-eq69.is, ws.element-raw-4.is, wp.if-raw-eq43.is, get_elem?-eq-get_or)
+                | inr wm ↦ grind (len, w.cur.is, ws.cur-is, ws.cur-2.is, ws.if-cur-len-then-raw-eq69.is, ws.element-raw-4.is, wm.if-raw-eq45.is, get_elem?-eq-get_or)
+              ]
+            | inr ws ↦ elim ws.not-then-cur-len-then-raw-eq69.branch [
+                | inl weof ↦ grind (len, w.cur.is, ws.cur-is, weof.if-cur-len-then-raw-eq69.is)
+                | inr wns ↦ grind (len, w.cur.is, ws.cur-is, wns.if-cur-len-then-raw-eq69.is, wns.element-raw-4.is, wns.if-raw-eq43.is, wns.if-raw-eq45.is, get_elem?-eq-get_or)
+              ]
+          ] in
+        grind (len, w.if-cur-len-3.is, he, hc2, w.if-cur-len-then-raw-eq69-2.is, w.element-raw-4.is, w.is_digit_swar-else-cur-len-2.ensures.spec, w.if-not-is_digit_swar-else-cur-len.is, w.scan_exp_digits-cur.ensures.scalar_eq, w.cur-is, get_elem?-eq-get_or)
+      | inr w ↦ elim w.not-then-cur-len-3.branch [
+          | inl weof ↦ grind (len, weof.if-cur-len-3.is, w.cur-is)
+          | inr wne ↦ grind (len, wne.if-cur-len-3.is, wne.element-raw-3.is, wne.if-raw-eq101.is, wne.if-raw-eq69.is, w.cur-is, get_elem?-eq-get_or)
+        ]
+    ] in
+  let hfrac : spec_scan_number_frac raw known.if-first-eq48.cur ≡ Ok known.after-if-cur-len-3.cur =
+    elim known.after-if-cur-len-2.branch [
+      | inl w ↦
+        grind (len, w.if-cur-len-2.is, w.element-raw-3.is, w.if-raw-eq46.is, w.cur.is, w.if-cur-len-then-raw-eq46.is, w.element-raw-4.is, w.is_digit_swar-else-cur-len.ensures.spec, w.if-not-is_digit_swar.is, w.scan_frac_digits-cur.ensures.scalar_eq, w.cur-is, hexp, get_elem?-eq-get_or)
+      | inr w ↦ elim w.not-then-cur-len-2.branch [
+          | inl weof ↦ grind (len, weof.if-cur-len-2.is, w.cur-is, hexp)
+          | inr wnd ↦ grind (len, wnd.if-cur-len-2.is, wnd.element-raw-3.is, wnd.if-raw-eq46.is, w.cur-is, hexp, get_elem?-eq-get_or)
+        ]
+    ] in
+  let hnum : spec_scan_number raw 0 ≡ Ok known.after-if-cur-len-3.cur =
+    elim known.if-first-eq48.branch [
+      | inl w ↦ elim w.not-then-cur-len.branch [
+          | inl weof ↦
+            grind (len, hc0, known.if-cur-len.is, known.element-raw-2.is, w.if-first-eq48.is, w.cur.is, w.cur-is, weof.if-cur-len-then-first-eq48.is, hfrac, get_elem?-eq-get_or)
+          | inr wnd ↦
+            grind (len, hc0, known.if-cur-len.is, known.element-raw-2.is, w.if-first-eq48.is, w.cur.is, w.cur-is, wnd.if-cur-len-then-first-eq48.is, wnd.element-raw-3.is, wnd.is_digit_swar.ensures.spec, wnd.if-is_digit_swar.is, hfrac, get_elem?-eq-get_or)
+        ]
+      | inr w ↦
+        grind (len, hc0, known.if-cur-len.is, known.element-raw-2.is, w.if-first-eq48.is, w.if-first-ge49.is, w.if-first-le57.is, w.scan_int_digits-cur.ensures.scalar_eq, w.cur-is, hfrac, get_elem?-eq-get_or)
+    ] in
+  ( hnum ∙ ap Ok (known.if-cur-len-4.is ∙ len)
+  , grind (hp, known.neg.is, known.element-raw.is, get_elem?-eq-get_or)
+  )
