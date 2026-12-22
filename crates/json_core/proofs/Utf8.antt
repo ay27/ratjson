@@ -1,0 +1,427 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Utf8 ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.json_core.crate.needs use
+    utf8-parse_hex4-returns-clause-bounded-goal,
+    utf8-push_utf8_scalar-returns-clause-preserves_utf8-goal,
+    utf8-unescape_string-loop-pos-init-goal,
+    utf8-unescape_string-loop-pos-preserved-goal,
+    utf8-unescape_string-returns-clause-valid_out-goal,
+    utf8-validate_utf8_multibyte-returns-clause-valid_slice-goal
+from Rattle.json_core.specs.Swar use all_satisfy, is_plain_unesc_byte
+from Rattle.json_core.specs.Utf8 use
+    Utf8State, is_s0, is_utf8_cont_b, utf8_dfa, utf8_step, valid_scalar, valid_utf8,
+    valid_utf8_1b, valid_utf8_2b, valid_utf8_3b, valid_utf8_4b
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Some, [], bit_and, bit_or, cond, drop, eqb, false, inl, inr, leb,
+    length, ltb, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≤◌
+from native.Bits use bit_and-two-pow-sub-one, bit_laws, bit_or-lt-two-pow
+from native.List use drop-eq-get_or-cons, drop-take, get_elem?, get_elem?-eq-get_or, get_or
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Strict RFC 3629 UTF-8 closure under concatenation
+
+pub utf8_dfa_append :
+  (st : Utf8State) (xs ys : List ℕ) →
+  utf8_dfa st xs ≡ true →
+  utf8_dfa Utf8State.s0 ys ≡ true →
+  utf8_dfa st (xs ++ ys) ≡ true
+unfolding utf8_dfa
+utf8_dfa_append st [] ys hx hy =
+  elim st as (λ s. is_s0 s ≡ true → utf8_dfa s ys ≡ true) [
+    | Utf8State.s0 ↦ λ _. hy
+    | Utf8State.c1 ↦ λ h. absurd (grind h)
+    | Utf8State.c2 ↦ λ h. absurd (grind h)
+    | Utf8State.c3 ↦ λ h. absurd (grind h)
+    | Utf8State.e0 ↦ λ h. absurd (grind h)
+    | Utf8State.ed ↦ λ h. absurd (grind h)
+    | Utf8State.f0 ↦ λ h. absurd (grind h)
+    | Utf8State.f4 ↦ λ h. absurd (grind h)
+  ] hx
+utf8_dfa_append st (b ∷ rest) ys hx hy =
+  elim (utf8_step st b) as (λ o.
+    elim o [ None ↦ false | Some next ↦ utf8_dfa next rest ] ≡ true →
+    elim o [ None ↦ false | Some next ↦ utf8_dfa next (rest ++ ys) ] ≡ true) [
+    | None ↦ λ h. absurd (grind h)
+    | Some next ↦ λ h. utf8_dfa_append next rest ys h hy
+  ] hx
+
+pub valid_utf8_append :
+  (xs ys : List ℕ) → valid_utf8 xs → valid_utf8 ys → valid_utf8 (xs ++ ys)
+valid_utf8_append xs ys hx hy = utf8_dfa_append Utf8State.s0 xs ys hx hy
+
+pub valid_utf8_nil : valid_utf8 []
+unfolding utf8_dfa
+valid_utf8_nil = refl
+
+pub valid_utf8_single : (b0 : ℕ) → valid_utf8_1b b0 ≡ true → valid_utf8 [ b0 ]
+unfolding utf8_dfa
+valid_utf8_single b0 h = grind_qf h
+
+pub valid_utf8_pair : (b0 b1 : ℕ) → valid_utf8_2b b0 b1 ≡ true → valid_utf8 [ b0, b1 ]
+unfolding utf8_dfa
+valid_utf8_pair b0 b1 h = grind_qf h
+
+pub valid_utf8_triple : (b0 b1 b2 : ℕ) → valid_utf8_3b b0 b1 b2 ≡ true → valid_utf8 [ b0, b1, b2 ]
+unfolding utf8_dfa
+valid_utf8_triple b0 b1 b2 h = grind_qf h
+
+pub valid_utf8_quad :
+  (b0 b1 b2 b3 : ℕ) → valid_utf8_4b b0 b1 b2 b3 ≡ true → valid_utf8 [ b0, b1, b2, b3 ]
+unfolding utf8_dfa
+valid_utf8_quad b0 b1 b2 b3 h = grind_qf h
+
+-- ---- Slice helpers for UTF-8 chunks
+
+take_drop_cons :
+  (xs : List ℕ) (p n b : ℕ) →
+  p < length xs →
+  get_elem? xs p ≡ Some b →
+  take (suc n) (drop p xs) ≡ b ∷ take n (drop (suc p) xs)
+take_drop_cons xs p n b hlt hget =
+  let hb : get_or xs p 0 ≡ b = grind (hget, get_elem?-eq-get_or xs 0 hlt) in
+  let hdrop : drop p xs ≡ b ∷ drop (suc p) xs =
+    drop-eq-get_or-cons xs p 0 hlt ∙ ap (λ v. v ∷ drop (suc p) xs) hb in
+  ap (take (suc n)) hdrop
+
+between_eq_2 :
+  (xs : List ℕ) (p b0 b1 : ℕ) →
+  p + 2 ≤ length xs →
+  get_elem? xs p ≡ Some b0 →
+  get_elem? xs (p + 1) ≡ Some b1 →
+  drop p (take (p + 2) xs) ≡ [ b0, b1 ]
+between_eq_2 xs p b0 b1 hlen h0 h1 =
+  let h1' : get_elem? xs (suc p) ≡ Some b1 = grind h1 in
+  let hk : (p + 2) - p ≡ 2 = omega in
+  drop-take p (p + 2) xs
+  ∙ ap (λ k. take k (drop p xs)) hk
+  ∙ take_drop_cons xs p 1 b0 omega h0
+  ∙ ap (λ r. b0 ∷ r) (take_drop_cons xs (suc p) 0 b1 omega h1')
+
+between_eq_3 :
+  (xs : List ℕ) (p b0 b1 b2 : ℕ) →
+  p + 3 ≤ length xs →
+  get_elem? xs p ≡ Some b0 →
+  get_elem? xs (p + 1) ≡ Some b1 →
+  get_elem? xs (p + 2) ≡ Some b2 →
+  drop p (take (p + 3) xs) ≡ [ b0, b1, b2 ]
+between_eq_3 xs p b0 b1 b2 hlen h0 h1 h2 =
+  let h1' : get_elem? xs (suc p) ≡ Some b1 = grind h1 in
+  let h2' : get_elem? xs (suc (suc p)) ≡ Some b2 = grind h2 in
+  let hk : (p + 3) - p ≡ 3 = omega in
+  drop-take p (p + 3) xs
+  ∙ ap (λ k. take k (drop p xs)) hk
+  ∙ take_drop_cons xs p 2 b0 omega h0
+  ∙ ap (λ r. b0 ∷ r) (
+      take_drop_cons xs (suc p) 1 b1 omega h1'
+      ∙ ap (λ r. b1 ∷ r) (take_drop_cons xs (suc (suc p)) 0 b2 omega h2')
+    )
+
+between_eq_4 :
+  (xs : List ℕ) (p b0 b1 b2 b3 : ℕ) →
+  p + 4 ≤ length xs →
+  get_elem? xs p ≡ Some b0 →
+  get_elem? xs (p + 1) ≡ Some b1 →
+  get_elem? xs (p + 2) ≡ Some b2 →
+  get_elem? xs (p + 3) ≡ Some b3 →
+  drop p (take (p + 4) xs) ≡ [ b0, b1, b2, b3 ]
+between_eq_4 xs p b0 b1 b2 b3 hlen h0 h1 h2 h3 =
+  let h1' : get_elem? xs (suc p) ≡ Some b1 = grind h1 in
+  let h2' : get_elem? xs (suc (suc p)) ≡ Some b2 = grind h2 in
+  let h3' : get_elem? xs (suc (suc (suc p))) ≡ Some b3 = grind h3 in
+  let hk : (p + 4) - p ≡ 4 = omega in
+  drop-take p (p + 4) xs
+  ∙ ap (λ k. take k (drop p xs)) hk
+  ∙ take_drop_cons xs p 3 b0 omega h0
+  ∙ ap (λ r. b0 ∷ r) (
+      take_drop_cons xs (suc p) 2 b1 omega h1'
+      ∙ ap (λ r. b1 ∷ r) (
+          take_drop_cons xs (suc (suc p)) 1 b2 omega h2'
+          ∙ ap (λ r. b2 ∷ r) (take_drop_cons xs (suc (suc (suc p))) 0 b3 omega h3')
+        )
+    )
+
+valid_utf8_take_drop_ascii :
+  (xs : List ℕ) (n p : ℕ) →
+  p + n ≤ length xs →
+  all_satisfy is_plain_unesc_byte xs p (p + n) →
+  valid_utf8 (take n (drop p xs))
+unfolding utf8_dfa
+valid_utf8_take_drop_ascii xs zero p hlen hall = refl
+valid_utf8_take_drop_ascii xs (suc n) p hlen hall =
+  let b0 = get_or xs p 0 in
+  let hget : get_elem? xs p ≡ Some b0 = get_elem?-eq-get_or xs 0 omega in
+  let hplain : is_plain_unesc_byte b0 ≡ true = hall p b0 omega omega hget in
+  let h1 : valid_utf8_1b b0 ≡ true = grind_qf hplain in
+  let hcons : take (suc n) (drop p xs) ≡ b0 ∷ take n (drop (suc p) xs) =
+    take_drop_cons xs p n b0 omega hget in
+  let hall' : all_satisfy is_plain_unesc_byte xs (suc p) (suc p + n) =
+    λ i b hlo hhi hi. hall i b omega omega hi in
+  let ih : valid_utf8 (take n (drop (suc p) xs)) =
+    valid_utf8_take_drop_ascii xs n (suc p) omega hall' in
+  rw (hcons, h1) ih
+
+pub valid_utf8_between_plain :
+  (xs : List ℕ) (lo hi : ℕ) →
+  lo ≤ hi →
+  hi ≤ length xs →
+  all_satisfy is_plain_unesc_byte xs lo hi →
+  valid_utf8 (drop lo (take hi xs))
+valid_utf8_between_plain xs lo hi hle hlen hall =
+  let hall' : all_satisfy is_plain_unesc_byte xs lo (lo + (hi - lo)) =
+    λ i b h1 h2 hg. hall i b h1 omega hg in
+  rw (drop-take lo hi xs) (valid_utf8_take_drop_ascii xs (hi - lo) lo omega hall')
+
+-- ---- Bit-packing helpers for UTF-8 encoding
+
+or_128 : (x : ℕ) → x < 64 → bit_or 128 x ≡ 128 + x
+or_128 x h = grind bit_laws
+
+or_192 : (x : ℕ) → x < 32 → bit_or 192 x ≡ 192 + x
+or_192 x h = grind bit_laws
+
+or_224 : (x : ℕ) → x < 16 → bit_or 224 x ≡ 224 + x
+or_224 x h = grind bit_laws
+
+or_240 : (x : ℕ) → x < 8 → bit_or 240 x ≡ 240 + x
+or_240 x h = grind bit_laws
+
+and_63 : (x : ℕ) → bit_and x 63 ≡ x % 64
+and_63 x = bit_and-two-pow-sub-one 6 x
+
+-- ---- Goal proofs for `utf8.rt`
+
+pub utf8-parse_hex4-returns-clause-bounded {𝓁} : utf8-parse_hex4-returns-clause-bounded-goal {𝓁}
+utf8-parse_hex4-returns-clause-bounded known v heq =
+  let h0 : known.in-Some.field-0 < 16 = known.hex_digit.ensures.bounded _ known.in-Some.is in
+  let h1 : known.in-Some-hex_digit.field-0 < 16 = known.hex_digit-2.ensures.bounded _ known.in-Some-hex_digit.is in
+  let h2 : known.in-Some-hex_digit-2.field-0 < 16 = known.hex_digit-3.ensures.bounded _ known.in-Some-hex_digit-2.is in
+  let h3 : known.in-Some-hex_digit-3.field-0 < 16 = known.hex_digit-4.ensures.bounded _ known.in-Some-hex_digit-3.is in
+  let p0 : (known.in-Some.field-0 * (2 ^ 12)) % (2 ^ 32) < 2 ^ 16 = omega in
+  let p1 : (known.in-Some-hex_digit.field-0 * (2 ^ 8)) % (2 ^ 32) < 2 ^ 16 = omega in
+  let p2 : (known.in-Some-hex_digit-2.field-0 * (2 ^ 4)) % (2 ^ 32) < 2 ^ 16 = omega in
+  let p3 : known.in-Some-hex_digit-3.field-0 < 2 ^ 16 = omega in
+  let o1 = bit_or-lt-two-pow 16 _ _ p0 p1 in
+  let o2 = bit_or-lt-two-pow 16 _ _ o1 p2 in
+  let o3 = bit_or-lt-two-pow 16 _ _ o2 p3 in
+  grind (heq, o3)
+
+pub utf8-validate_utf8_multibyte-returns-clause-valid_slice {𝓁} :
+  utf8-validate_utf8_multibyte-returns-clause-valid_slice-goal {𝓁}
+utf8-validate_utf8_multibyte-returns-clause-valid_slice known next heq =
+  let xs = known.args.input.now in
+  let p = known.args.pos in
+  let b0 = known.element-input.value in
+  elim known.after-if-b0-ge194.branch [
+    | inl w2 ↦
+      let hnext : next ≡ p + 2 = grind (heq, w2.value-is) in
+      let hslice : drop p (take (p + 2) xs) ≡ [ b0, w2.element-input-2.value ] =
+        between_eq_2 xs p b0 w2.element-input-2.value
+          (omega (known.len-len.ensures.value, known.rem.is, w2.if-rem-lt2.is))
+          known.element-input.is w2.element-input-2.is in
+      let hv : valid_utf8_2b b0 w2.element-input-2.value ≡ true =
+        grind_qf (w2.if-b0-ge194.is, w2.if-b0-le223.is, w2.is_cont.ensures.spec, w2.if-not-is_cont.is) in
+      rw (hnext, hslice) (valid_utf8_pair b0 w2.element-input-2.value hv)
+    | inr w_rest ↦ elim w_rest.after-if-b0-ge224.branch [
+        | inl w3 ↦
+          let hnext : next ≡ p + 3 = grind (heq, w_rest.value-is, w3.value-is) in
+          let b1 = w3.element-input-2.value in
+          let b2 = w3.element-input-3.value in
+          let hslice : drop p (take (p + 3) xs) ≡ [ b0, b1, b2 ] =
+            between_eq_3 xs p b0 b1 b2
+              (omega (known.len-len.ensures.value, known.rem.is, w3.if-rem-lt3.is))
+              known.element-input.is w3.element-input-2.is w3.element-input-3.is in
+          let hv : valid_utf8_3b b0 b1 b2 ≡ true =
+            elim w3.if-b0-eq224.branch [
+              | inl we0 ↦
+                grind_qf (w3.is_cont-then-b0-le239.ensures.spec, w3.if-not-is_cont-then-b0-le239.is,
+                  we0.if-b0-eq224.is, we0.if-b1-lt160.is, we0.if-b1-gt191.is)
+              | inr wne0 ↦ elim wne0.if-b0-eq237.branch [
+                  | inl wed ↦
+                    grind_qf (w3.is_cont-then-b0-le239.ensures.spec, w3.if-not-is_cont-then-b0-le239.is,
+                      wed.if-b0-eq237.is, wed.if-b1-lt128.is, wed.if-b1-gt159.is)
+                  | inr wmid ↦
+                    grind_qf (w3.if-b0-ge224.is, w3.if-b0-le239.is,
+                      w3.is_cont-then-b0-le239.ensures.spec, w3.if-not-is_cont-then-b0-le239.is,
+                      wne0.if-b0-eq224.is, wmid.if-b0-eq237.is,
+                      wmid.is_cont-else-b0-eq237.ensures.spec, wmid.if-not-is_cont-else-b0-eq237.is)
+                ]
+            ] in
+          rw (hnext, hslice) (valid_utf8_triple b0 b1 b2 hv)
+        | inr w_rest2 ↦ elim w_rest2.after-if-b0-ge240.branch [
+            | inl w4 ↦
+              let hnext : next ≡ p + 4 = grind (heq, w_rest.value-is, w_rest2.value-is, w4.value-is) in
+              let b1 = w4.element-input-2.value in
+              let b2 = w4.element-input-3.value in
+              let b3 = w4.element-input-4.value in
+              let hslice : drop p (take (p + 4) xs) ≡ [ b0, b1, b2, b3 ] =
+                between_eq_4 xs p b0 b1 b2 b3
+                  (omega (known.len-len.ensures.value, known.rem.is, w4.if-rem-lt4.is))
+                  known.element-input.is w4.element-input-2.is w4.element-input-3.is w4.element-input-4.is in
+              let hv : valid_utf8_4b b0 b1 b2 b3 ≡ true =
+                elim w4.if-b0-eq240.branch [
+                  | inl wf0 ↦
+                    grind_qf (w4.is_cont-then-b0-le244.ensures.spec, w4.if-not-is_cont-then-b0-le244.is,
+                      w4.is_cont-else-not-is_cont.ensures.spec, w4.if-not-is_cont-else-not-is_cont.is,
+                      wf0.if-b0-eq240.is, wf0.if-b1-lt144.is, wf0.if-b1-gt191-else-b1-lt144.is)
+                  | inr wnf0 ↦ elim wnf0.if-b0-eq244.branch [
+                      | inl wf4 ↦
+                        grind_qf (w4.is_cont-then-b0-le244.ensures.spec, w4.if-not-is_cont-then-b0-le244.is,
+                          w4.is_cont-else-not-is_cont.ensures.spec, w4.if-not-is_cont-else-not-is_cont.is,
+                          wf4.if-b0-eq244.is, wf4.if-b1-lt128-then-b0-eq244.is, wf4.if-b1-gt143.is)
+                      | inr wmid ↦
+                        grind_qf (w4.if-b0-ge240.is, w4.if-b0-le244.is,
+                          w4.is_cont-then-b0-le244.ensures.spec, w4.if-not-is_cont-then-b0-le244.is,
+                          w4.is_cont-else-not-is_cont.ensures.spec, w4.if-not-is_cont-else-not-is_cont.is,
+                          wnf0.if-b0-eq240.is, wmid.if-b0-eq244.is,
+                          wmid.is_cont-else-b0-eq244.ensures.spec, wmid.if-not-is_cont-else-b0-eq244.is)
+                    ]
+                ] in
+              rw (hnext, hslice) (valid_utf8_quad b0 b1 b2 b3 hv)
+            | inr werr ↦ absurd (grind (heq, w_rest.value-is, w_rest2.value-is, werr.value-is))
+          ]
+      ]
+  ]
+
+pub utf8-push_utf8_scalar-returns-clause-preserves_utf8 {𝓁} :
+  utf8-push_utf8_scalar-returns-clause-preserves_utf8-goal {𝓁}
+utf8-push_utf8_scalar-returns-clause-preserves_utf8 known hold hsc =
+  let cp = known.args.cp in
+  elim known.if-cp-le127.branch [
+    | inl w1 ↦
+      let hv : valid_utf8 [ cp ] = valid_utf8_single cp (grind_qf w1.if-cp-le127.is) in
+      rw w1.push.ensures.value (valid_utf8_append known.args.out.old [ cp ] hold hv)
+    | inr w_gt127 ↦ elim w_gt127.if-cp-le2047.branch [
+        | inl w2 ↦
+          let b0 = bit_or 192 (cp / (2 ^ 6)) in
+          let b1 = bit_or 128 (bit_and cp 63) in
+          let hb0 : b0 ≡ 192 + cp / 64 = or_192 (cp / 64) (omega w2.if-cp-le2047.is) in
+          let hb1 : b1 ≡ 128 + cp % 64 = ap (bit_or 128) (and_63 cp) ∙ or_128 (cp % 64) omega in
+          let hv : valid_utf8 [ b0, b1 ] =
+            valid_utf8_pair b0 b1 (grind_qf (hb0, hb1, w_gt127.if-cp-le127.is, w2.if-cp-le2047.is)) in
+          let hlist : known.args.out.new ≡ known.args.out.old ++ [ b0, b1 ] =
+            w2.push-then-cp-le2047-2.ensures.value
+            ∙ ap (λ l. l ++ [ b1 ]) w2.push-then-cp-le2047.ensures.value
+            ∙ append_assoc known.args.out.old [ b0 ] [ b1 ] in
+          rw hlist (valid_utf8_append known.args.out.old [ b0, b1 ] hold hv)
+        | inr w_gt2047 ↦ elim w_gt2047.if-cp-le65535.branch [
+            | inl w3 ↦
+              let b0 = bit_or 224 (cp / (2 ^ 12)) in
+              let b1 = bit_or 128 (bit_and (cp / (2 ^ 6)) 63) in
+              let b2 = bit_or 128 (bit_and cp 63) in
+              let hb0 : b0 ≡ 224 + cp / 4096 = or_224 (cp / 4096) (omega w3.if-cp-le65535.is) in
+              let hb1 : b1 ≡ 128 + (cp / 64) % 64 = ap (bit_or 128) (and_63 (cp / 64)) ∙ or_128 ((cp / 64) % 64) omega in
+              let hb2 : b2 ≡ 128 + cp % 64 = ap (bit_or 128) (and_63 cp) ∙ or_128 (cp % 64) omega in
+              let hv3b : valid_utf8_3b b0 b1 b2 ≡ true =
+                elim hsc.1 [
+                  | inl hlo ↦ grind_qf (hb0, hb1, hb2, w_gt2047.if-cp-le2047.is, hlo)
+                  | inr hhi ↦ grind_qf (hb0, hb1, hb2, hhi, w3.if-cp-le65535.is)
+                ] in
+              let hv : valid_utf8 [ b0, b1, b2 ] = valid_utf8_triple b0 b1 b2 hv3b in
+              let hlist : known.args.out.new ≡ known.args.out.old ++ [ b0, b1, b2 ] =
+                w3.push-then-cp-le65535-3.ensures.value
+                ∙ ap (λ l. l ++ [ b2 ]) (
+                    w3.push-then-cp-le65535-2.ensures.value
+                    ∙ ap (λ l. l ++ [ b1 ]) w3.push-then-cp-le65535.ensures.value
+                    ∙ append_assoc known.args.out.old [ b0 ] [ b1 ]
+                  )
+                ∙ append_assoc known.args.out.old [ b0, b1 ] [ b2 ] in
+              rw hlist (valid_utf8_append known.args.out.old [ b0, b1, b2 ] hold hv)
+            | inr w_gt65535 ↦ elim w_gt65535.if-cp-le1114111.branch [
+                | inl w4 ↦
+                  let b0 = bit_or 240 (cp / (2 ^ 18)) in
+                  let b1 = bit_or 128 (bit_and (cp / (2 ^ 12)) 63) in
+                  let b2 = bit_or 128 (bit_and (cp / (2 ^ 6)) 63) in
+                  let b3 = bit_or 128 (bit_and cp 63) in
+                  let hb0 : b0 ≡ 240 + cp / 262144 = or_240 (cp / 262144) (omega w4.if-cp-le1114111.is) in
+                  let hb1 : b1 ≡ 128 + (cp / 4096) % 64 = ap (bit_or 128) (and_63 (cp / 4096)) ∙ or_128 ((cp / 4096) % 64) omega in
+                  let hb2 : b2 ≡ 128 + (cp / 64) % 64 = ap (bit_or 128) (and_63 (cp / 64)) ∙ or_128 ((cp / 64) % 64) omega in
+                  let hb3 : b3 ≡ 128 + cp % 64 = ap (bit_or 128) (and_63 cp) ∙ or_128 (cp % 64) omega in
+                  let hv : valid_utf8 [ b0, b1, b2, b3 ] =
+                    valid_utf8_quad b0 b1 b2 b3
+                      (grind_qf (hb0, hb1, hb2, hb3, w_gt65535.if-cp-le65535.is, w4.if-cp-le1114111.is)) in
+                  let hlist : known.args.out.new ≡ known.args.out.old ++ [ b0, b1, b2, b3 ] =
+                    w4.push-then-cp-le1114111-4.ensures.value
+                    ∙ ap (λ l. l ++ [ b3 ]) (
+                        w4.push-then-cp-le1114111-3.ensures.value
+                        ∙ ap (λ l. l ++ [ b2 ]) (
+                            w4.push-then-cp-le1114111-2.ensures.value
+                            ∙ ap (λ l. l ++ [ b1 ]) w4.push-then-cp-le1114111.ensures.value
+                            ∙ append_assoc known.args.out.old [ b0 ] [ b1 ]
+                          )
+                        ∙ append_assoc known.args.out.old [ b0, b1 ] [ b2 ]
+                      )
+                    ∙ append_assoc known.args.out.old [ b0, b1, b2 ] [ b3 ] in
+                  rw hlist (valid_utf8_append known.args.out.old [ b0, b1, b2, b3 ] hold hv)
+                | inr w_over ↦ absurd (omega (hsc.0, w_over.if-cp-le1114111.is))
+              ]
+          ]
+      ]
+  ]
+
+pub utf8-unescape_string-loop-pos-init {𝓁} : utf8-unescape_string-loop-pos-init-goal {𝓁}
+utf8-unescape_string-loop-pos-init known =
+  (omega, rw known.with_capacity-out.ensures.value valid_utf8_nil)
+
+pub utf8-unescape_string-loop-pos-preserved {𝓁} : utf8-unescape_string-loop-pos-preserved-goal {𝓁}
+utf8-unescape_string-loop-pos-preserved known =
+  let raw = known.args.raw.now in
+  let hplain_out : valid_utf8 known.if-plain_end-pos.out =
+    elim known.if-plain_end-pos.branch [
+      | inl wp ↦
+        let hslice : valid_utf8 (drop known.loop-pos.pos (take known.skip_plain_unescape-plain_end.result raw)) =
+          valid_utf8_between_plain raw known.loop-pos.pos known.skip_plain_unescape-plain_end.result
+            known.skip_plain_unescape-plain_end.ensures.twin.0
+            known.skip_plain_unescape-plain_end.ensures.twin.1
+            known.skip_plain_unescape-plain_end.ensures.twin.2 in
+        let happ : known.if-plain_end-pos.out ≡ known.loop-pos.out ++ drop known.loop-pos.pos (take known.skip_plain_unescape-plain_end.result raw) =
+          grind (auto, wp.out-is, wp.index.ensures.value, wp.extend_from_slice.ensures.value) in
+        rw happ (valid_utf8_append known.loop-pos.out _ known.loop-pos.invariant.1 hslice)
+      | inr wp ↦ rw wp.out-is known.loop-pos.invariant.1
+    ] in
+  elim known.if-b-eq92.branch [
+    | inl wesc ↦
+      let hsc = wesc.parse_escape-esc_out.ensures.scalar _ wesc.in_ok-esc_out.is in
+      let hadv = wesc.parse_escape-esc_out.ensures.advances _ wesc.in_ok-esc_out.is in
+      ( omega (wesc.pos-is, hadv.1, known.len-len.ensures.value)
+      , rw wesc.out-is (wesc.push_utf8_scalar.ensures.preserves_utf8 hplain_out hsc)
+      )
+    | inr wmb ↦
+      let hmb = wmb.validate_utf8_multibyte-next.ensures.valid_slice _ wmb.in_ok-next.is in
+      let hadv = wmb.validate_utf8_multibyte-next.ensures.advances _ wmb.in_ok-next.is in
+      let happ : known.if-b-eq92.out ≡ known.if-plain_end-pos.out ++ drop known.if-plain_end-pos.pos (take wmb.in_ok-next.field-0 raw) =
+        grind (auto, wmb.out-is, wmb.index-else-b-lt32.ensures.value, wmb.extend_from_slice-else-b-lt32.ensures.value) in
+      ( omega (wmb.pos-is, hadv.1, known.len-len.ensures.value)
+      , rw happ (valid_utf8_append known.if-plain_end-pos.out _ hplain_out hmb)
+      )
+  ]
+
+pub utf8-unescape_string-returns-clause-valid_out {𝓁} :
+  utf8-unescape_string-returns-clause-valid_out-goal {𝓁}
+utf8-unescape_string-returns-clause-valid_out known out heq =
+  let raw = known.args.raw.now in
+  let hvalid : valid_utf8 known.after-loop-pos.out =
+    elim known.after-loop-pos.branch [
+      | inl wbrk ↦
+        rw wbrk.out-is (
+          elim wbrk.if-plain_end-pos.branch [
+            | inl wp ↦
+              let hslice : valid_utf8 (drop known.loop-pos.pos (take wbrk.skip_plain_unescape-plain_end.result raw)) =
+                valid_utf8_between_plain raw known.loop-pos.pos wbrk.skip_plain_unescape-plain_end.result
+                  wbrk.skip_plain_unescape-plain_end.ensures.twin.0
+                  wbrk.skip_plain_unescape-plain_end.ensures.twin.1
+                  wbrk.skip_plain_unescape-plain_end.ensures.twin.2 in
+              let happ : wbrk.if-plain_end-pos.out ≡ known.loop-pos.out ++ drop known.loop-pos.pos (take wbrk.skip_plain_unescape-plain_end.result raw) =
+                grind (auto, wp.out-is, wp.index.ensures.value, wp.extend_from_slice.ensures.value) in
+              rw happ (valid_utf8_append known.loop-pos.out _ known.loop-pos.invariant.1 hslice)
+            | inr wp ↦ rw wp.out-is known.loop-pos.invariant.1
+          ]
+        )
+      | inr wend ↦ rw wend.out-is known.loop-pos.invariant.1
+    ] in
+  let hout : out ≡ known.after-loop-pos.out = grind heq in
+  rw hout hvalid

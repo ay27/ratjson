@@ -1,0 +1,412 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.json_core.specs.Swar use is_plain_str_byte, is_ws_byte, scan_while
+from Rattle.json_core.specs.Utf8 use is_utf8_cont_b
+from Rattle.json_core.types use types-JsonError, types-ParseLimits, types-Tape
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_or, cond, drop, eqb, false, leb,
+    length, ltb, not, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≤◌
+from native.List use get_elem?, get_or
+from std.List use map
+
+-- Error constructor matching `JsonError::new(code, offset)`.
+abbrev pub mk_err : ℕ → ℕ → types-JsonError
+mk_err code offset = record { code = code; pad = 0; offset = offset }
+
+-- Erase the `Ok` payload to `()` while preserving `Err` verbatim.
+abbrev pub erase_ok : {A E : Type 0} → Result A E → Result ⊤ E
+erase_ok (Ok _) = Ok tt
+erase_ok (Err e) = Err e
+
+-- Map the `Ok` payload while preserving `Err` verbatim.
+abbrev pub map_ok : {A B E : Type 0} → (A → B) → Result A E → Result B E
+map_ok f (Ok a) = Ok (f a)
+map_ok _ (Err e) = Err e
+
+-- Polymorphic boolean map helper for projecting `ParseFrame.is_object`.
+abbrev pub map_bool : {A : Type 0} → (A → Bool) → List A → List Bool
+map_bool = map
+
+-- ---- Pure functional leaf specs: UTF-8 & JSON escapes
+
+abbrev pub spec_hex_digit : ℕ → Option ℕ
+spec_hex_digit b =
+  cond (leb 48 b && leb b 57) (Some (b - 48))
+    (cond (leb 97 b && leb b 102) (Some (b - 97 + 10))
+      (cond (leb 65 b && leb b 70) (Some (b - 65 + 10)) None))
+
+abbrev pub pack_hex4 : ℕ → ℕ → ℕ → ℕ → ℕ
+pack_hex4 d0 d1 d2 d3 =
+  bit_or (bit_or (bit_or ((d0 * 2 ^ 12) % 2 ^ 32) ((d1 * 2 ^ 8) % 2 ^ 32)) ((d2 * 2 ^ 4) % 2 ^ 32)) d3
+
+abbrev pub spec_parse_hex4 : List ℕ → ℕ → Result ℕ types-JsonError
+spec_parse_hex4 input pos =
+  let len = length input in
+  cond (ltb (len - pos) 4)
+    (Err (mk_err 1 pos))
+    (elim (spec_hex_digit (get_or input pos 0)) [
+      | None ↦ Err (mk_err 5 pos)
+      | Some d0 ↦ elim (spec_hex_digit (get_or input (pos + 1) 0)) [
+          | None ↦ Err (mk_err 5 (pos + 1))
+          | Some d1 ↦ elim (spec_hex_digit (get_or input (pos + 2) 0)) [
+              | None ↦ Err (mk_err 5 (pos + 2))
+              | Some d2 ↦ elim (spec_hex_digit (get_or input (pos + 3) 0)) [
+                  | None ↦ Err (mk_err 5 (pos + 3))
+                  | Some d3 ↦ Ok (pack_hex4 d0 d1 d2 d3)
+                ]
+            ]
+        ]
+    ])
+
+abbrev pub spec_validate_utf8_multibyte : List ℕ → ℕ → Result ℕ types-JsonError
+spec_validate_utf8_multibyte input pos =
+  let len = length input in
+  let rem = len - pos in
+  let b0 = get_or input pos 0 in
+  cond (leb 0xC2 b0 && leb b0 0xDF)
+    (cond (ltb rem 2) (Err (mk_err 4 pos))
+      (cond (not (is_utf8_cont_b (get_or input (pos + 1) 0))) (Err (mk_err 4 pos))
+        (Ok (pos + 2))))
+    (cond (leb 0xE0 b0 && leb b0 0xEF)
+      (cond (ltb rem 3) (Err (mk_err 4 pos))
+        (let b1 = get_or input (pos + 1) 0 in
+         let b2 = get_or input (pos + 2) 0 in
+         cond (not (is_utf8_cont_b b2)) (Err (mk_err 4 pos))
+           (cond (eqb b0 0xE0)
+             (cond (ltb b1 0xA0 || ltb 0xBF b1) (Err (mk_err 4 pos)) (Ok (pos + 3)))
+             (cond (eqb b0 0xED)
+               (cond (ltb b1 0x80 || ltb 0x9F b1) (Err (mk_err 4 pos)) (Ok (pos + 3)))
+               (cond (not (is_utf8_cont_b b1)) (Err (mk_err 4 pos)) (Ok (pos + 3)))))))
+      (cond (leb 0xF0 b0 && leb b0 0xF4)
+        (cond (ltb rem 4) (Err (mk_err 4 pos))
+          (let b1 = get_or input (pos + 1) 0 in
+           let b2 = get_or input (pos + 2) 0 in
+           let b3 = get_or input (pos + 3) 0 in
+           cond (not (is_utf8_cont_b b2) || not (is_utf8_cont_b b3)) (Err (mk_err 4 pos))
+             (cond (eqb b0 0xF0)
+               (cond (ltb b1 0x90 || ltb 0xBF b1) (Err (mk_err 4 pos)) (Ok (pos + 4)))
+               (cond (eqb b0 0xF4)
+                 (cond (ltb b1 0x80 || ltb 0x8F b1) (Err (mk_err 4 pos)) (Ok (pos + 4)))
+                 (cond (not (is_utf8_cont_b b1)) (Err (mk_err 4 pos)) (Ok (pos + 4)))))))
+        (Err (mk_err 4 pos))))
+
+abbrev pub spec_parse_escape : List ℕ → ℕ → Result (ℕ × ℕ) types-JsonError
+spec_parse_escape input pos =
+  let len = length input in
+  cond (ltb (len - pos) 2)
+    (Err (mk_err 1 pos))
+    (let esc = get_or input (pos + 1) 0 in
+     cond (eqb esc 34) (Ok (pos + 2, 0x22))
+       (cond (eqb esc 92) (Ok (pos + 2, 0x5C))
+         (cond (eqb esc 47) (Ok (pos + 2, 0x2F))
+           (cond (eqb esc 98) (Ok (pos + 2, 0x08))
+             (cond (eqb esc 102) (Ok (pos + 2, 0x0C))
+               (cond (eqb esc 110) (Ok (pos + 2, 0x0A))
+                 (cond (eqb esc 114) (Ok (pos + 2, 0x0D))
+                   (cond (eqb esc 116) (Ok (pos + 2, 0x09))
+                     (cond (eqb esc 117)
+                       (cond (ltb (len - pos) 6)
+                         (Err (mk_err 1 (pos + 2)))
+                         (elim (spec_parse_hex4 input (pos + 2)) [
+                           | Err e ↦ Err e
+                           | Ok cu ↦
+                             let after_first = pos + 6 in
+                             cond (leb 0xD800 cu && leb cu 0xDBFF)
+                               (cond (ltb (len - after_first) 6)
+                                 (Err (mk_err 6 pos))
+                                 (cond (not (eqb (get_or input after_first 0) 92) || not (eqb (get_or input (after_first + 1) 0) 117))
+                                   (Err (mk_err 6 pos))
+                                   (elim (spec_parse_hex4 input (after_first + 2)) [
+                                     | Err e ↦ Err e
+                                     | Ok lo ↦
+                                       cond (ltb lo 0xDC00 || ltb 0xDFFF lo)
+                                         (Err (mk_err 6 pos))
+                                         (Ok (after_first + 6, 0x10000 + (cu - 0xD800) * 1024 + (lo - 0xDC00)))
+                                   ])))
+                               (cond (leb 0xDC00 cu && leb cu 0xDFFF)
+                                 (Err (mk_err 6 pos))
+                                 (Ok (after_first, cu)))
+                         ]))
+                       (Err (mk_err 5 pos)))))))))))
+
+abbrev pub spec_validate_escape : List ℕ → ℕ → Result ℕ types-JsonError
+spec_validate_escape input pos = map_ok (λ p. p.0) (spec_parse_escape input pos)
+
+-- ---- Pure functional leaf specs: literals, numbers, strings, scalars
+
+abbrev pub is_digit_byte : ℕ → Bool
+is_digit_byte b = leb 48 b && leb b 57
+
+unfoldable pub spec_match_lit_loop : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → types-JsonError
+spec_match_lit_loop input pat pos rem i zero = mk_err 1 (length input)
+spec_match_lit_loop input pat pos rem i (suc fuel) =
+  cond (ltb i rem)
+    (cond (eqb (get_or input (pos + i) 0) (get_or pat i 0))
+      (spec_match_lit_loop input pat pos rem (suc i) fuel)
+      (mk_err 9 pos))
+    (mk_err 1 (length input))
+
+abbrev pub pat_true : List ℕ
+pat_true = [ 116, 114, 117, 101 ]
+
+abbrev pub pat_false : List ℕ
+pat_false = [ 102, 97, 108, 115, 101 ]
+
+abbrev pub pat_null : List ℕ
+pat_null = [ 110, 117, 108, 108 ]
+
+abbrev pub spec_match_true : List ℕ → ℕ → Result ℕ types-JsonError
+spec_match_true input pos =
+  let len = length input in
+  let rem = len - pos in
+  cond (leb 4 rem
+        && eqb (get_or input pos 0) 116
+        && eqb (get_or input (pos + 1) 0) 114
+        && eqb (get_or input (pos + 2) 0) 117
+        && eqb (get_or input (pos + 3) 0) 101)
+    (Ok (pos + 4))
+    (cond (ltb rem 4)
+      (Err (spec_match_lit_loop input pat_true pos rem 0 rem))
+      (Err (mk_err 9 pos)))
+
+abbrev pub spec_match_false : List ℕ → ℕ → Result ℕ types-JsonError
+spec_match_false input pos =
+  let len = length input in
+  let rem = len - pos in
+  cond (leb 5 rem
+        && eqb (get_or input pos 0) 102
+        && eqb (get_or input (pos + 1) 0) 97
+        && eqb (get_or input (pos + 2) 0) 108
+        && eqb (get_or input (pos + 3) 0) 115
+        && eqb (get_or input (pos + 4) 0) 101)
+    (Ok (pos + 5))
+    (cond (ltb rem 5)
+      (Err (spec_match_lit_loop input pat_false pos rem 0 rem))
+      (Err (mk_err 9 pos)))
+
+abbrev pub spec_match_null : List ℕ → ℕ → Result ℕ types-JsonError
+spec_match_null input pos =
+  let len = length input in
+  let rem = len - pos in
+  cond (leb 4 rem
+        && eqb (get_or input pos 0) 110
+        && eqb (get_or input (pos + 1) 0) 117
+        && eqb (get_or input (pos + 2) 0) 108
+        && eqb (get_or input (pos + 3) 0) 108)
+    (Ok (pos + 4))
+    (cond (ltb rem 4)
+      (Err (spec_match_lit_loop input pat_null pos rem 0 rem))
+      (Err (mk_err 9 pos)))
+
+abbrev pub spec_scan_number_exp : List ℕ → ℕ → Result ℕ types-JsonError
+spec_scan_number_exp input cur =
+  let len = length input in
+  cond (ltb cur len && (eqb (get_or input cur 0) 101 || eqb (get_or input cur 0) 69))
+    (let c1 = cur + 1 in
+     let c2 = cond (ltb c1 len && (eqb (get_or input c1 0) 43 || eqb (get_or input c1 0) 45)) (c1 + 1) c1 in
+     cond (leb len c2 || not (is_digit_byte (get_or input c2 0)))
+       (Err (mk_err 8 c2))
+       (Ok (scan_while is_digit_byte input c2)))
+    (Ok cur)
+
+abbrev pub spec_scan_number_frac : List ℕ → ℕ → Result ℕ types-JsonError
+spec_scan_number_frac input cur =
+  let len = length input in
+  cond (ltb cur len && eqb (get_or input cur 0) 46)
+    (let c1 = cur + 1 in
+     cond (leb len c1 || not (is_digit_byte (get_or input c1 0)))
+       (Err (mk_err 8 c1))
+       (spec_scan_number_exp input (scan_while is_digit_byte input c1)))
+    (spec_scan_number_exp input cur)
+
+abbrev pub spec_scan_number : List ℕ → ℕ → Result ℕ types-JsonError
+spec_scan_number input pos =
+  let len = length input in
+  let c0 = cond (eqb (get_or input pos 0) 45) (pos + 1) pos in
+  cond (leb len c0)
+    (Err (mk_err 8 c0))
+    (let d = get_or input c0 0 in
+     cond (eqb d 48)
+       (let c1 = c0 + 1 in
+        cond (ltb c1 len && is_digit_byte (get_or input c1 0))
+          (Err (mk_err 8 c1))
+          (spec_scan_number_frac input c1))
+       (cond (leb 49 d && leb d 57)
+         (spec_scan_number_frac input (scan_while is_digit_byte input (c0 + 1)))
+         (Err (mk_err 8 c0))))
+
+unfoldable pub spec_scan_string_fuel : List ℕ → ℕ → ℕ → ℕ → Result ℕ types-JsonError
+spec_scan_string_fuel input start cur zero = Err (mk_err 1 start)
+spec_scan_string_fuel input start cur (suc fuel) =
+  let len = length input in
+  cond (leb len cur)
+    (Err (mk_err 1 start))
+    (let p = scan_while is_plain_str_byte input cur in
+     cond (leb len p)
+       (Err (mk_err 1 start))
+       (let b = get_or input p 0 in
+        cond (eqb b 34) (Ok (p + 1))
+          (cond (eqb b 92)
+            (elim (spec_validate_escape input p) [
+              | Err e ↦ Err e
+              | Ok next ↦ spec_scan_string_fuel input start next fuel
+            ])
+            (cond (ltb b 32)
+              (Err (mk_err 7 p))
+              (elim (spec_validate_utf8_multibyte input p) [
+                | Err e ↦ Err e
+                | Ok next ↦ spec_scan_string_fuel input start next fuel
+              ])))))
+
+abbrev pub spec_scan_string_from : List ℕ → ℕ → ℕ → Result ℕ types-JsonError
+spec_scan_string_from input start cur =
+  spec_scan_string_fuel input start cur (length input - cur)
+
+abbrev pub spec_scan_string : List ℕ → ℕ → Result ℕ types-JsonError
+spec_scan_string input pos =
+  spec_scan_string_from input pos (pos + 1)
+
+abbrev pub spec_scan_scalar : List ℕ → ℕ → ℕ → Result ℕ types-JsonError
+spec_scan_scalar input pos b =
+  cond (eqb b 34) (spec_scan_string input pos)
+    (cond (eqb b 116) (spec_match_true input pos)
+      (cond (eqb b 102) (spec_match_false input pos)
+        (cond (eqb b 110) (spec_match_null input pos)
+          (cond (eqb b 45 || is_digit_byte b) (spec_scan_number input pos)
+            (Err (mk_err 2 pos))))))
+
+-- ---- Shared RFC 8259 state-machine specification
+
+abbrev pub spec_bump : ℕ → ℕ → ℕ → Result ⊤ types-JsonError
+spec_bump count max_nodes pos =
+  cond (leb max_nodes count) (Err (mk_err 11 pos)) (Ok tt)
+
+abbrev pub spec_step_scalar : List ℕ → ℕ → ℕ → ℕ → ℕ → Result ℕ types-JsonError
+spec_step_scalar input pos b node_count max_nodes =
+  elim (spec_scan_scalar input pos b) [
+    | Err e ↦ Err e
+    | Ok next ↦ cond (leb max_nodes node_count) (Err (mk_err 11 pos)) (Ok next)
+  ]
+
+abbrev pub spec_close_container : List Bool → Bool → ℕ → ℕ → ℕ → Result ⊤ types-JsonError
+spec_close_container stk expect_obj close_pos node_count max_nodes =
+  elim (get_elem? stk (length stk - 1)) [
+    | None ↦ Err (mk_err 2 close_pos)
+    | Some is_obj ↦
+      cond (eqb_bool is_obj expect_obj)
+        (spec_bump node_count max_nodes close_pos)
+        (Err (mk_err 2 close_pos))
+  ]
+  where
+    eqb_bool : Bool → Bool → Bool
+    eqb_bool true true = true
+    eqb_bool false false = true
+    eqb_bool _ _ = false
+
+pub data StepOut : Type 0 where
+  cont : ℕ → ℕ → List Bool → ℕ → StepOut
+  done : ℕ → StepOut
+  fail : types-JsonError → StepOut
+
+abbrev pub spec_finish_ws : List ℕ → ℕ → Result ⊤ types-JsonError
+spec_finish_ws input pos =
+  let p = scan_while is_ws_byte input pos in
+  cond (ltb p (length input)) (Err (mk_err 3 p)) (Ok tt)
+
+abbrev pub spec_step :
+  List ℕ → ℕ → ℕ → ℕ → ℕ → List Bool → ℕ → StepOut
+spec_step input max_depth max_nodes pos state stack node_count =
+  let len = length input in
+  let p = scan_while is_ws_byte input pos in
+  cond (leb len p)
+    (StepOut.fail (mk_err 1 p))
+    (let b = get_or input p 0 in
+     cond (eqb state 0 || eqb state 2)
+       (cond (eqb state 2 && eqb b 93)
+         (elim (spec_close_container stack false p node_count max_nodes) [
+           | Err e ↦ StepOut.fail e
+           | Ok _ ↦
+             let stk' = take (length stack - 1) stack in
+             cond (eqb (length stk') 0) (StepOut.done (p + 1)) (StepOut.cont (p + 1) 1 stk' (node_count + 1))
+         ])
+         (cond (eqb b 123)
+           (cond (leb max_depth (length stack))
+             (StepOut.fail (mk_err 10 p))
+             (elim (spec_bump node_count max_nodes p) [
+               | Err e ↦ StepOut.fail e
+               | Ok _ ↦ StepOut.cont (p + 1) 3 (stack ++ [ true ]) (node_count + 1)
+             ]))
+           (cond (eqb b 91)
+             (cond (leb max_depth (length stack))
+               (StepOut.fail (mk_err 10 p))
+               (elim (spec_bump node_count max_nodes p) [
+                 | Err e ↦ StepOut.fail e
+                 | Ok _ ↦ StepOut.cont (p + 1) 2 (stack ++ [ false ]) (node_count + 1)
+               ]))
+             (elim (spec_step_scalar input p b node_count max_nodes) [
+               | Err e ↦ StepOut.fail e
+               | Ok next ↦
+                 cond (eqb (length stack) 0) (StepOut.done next) (StepOut.cont next 1 stack (node_count + 1))
+             ]))))
+       (cond (eqb state 3 || eqb state 4)
+         (cond (eqb state 3 && eqb b 125)
+           (elim (spec_close_container stack true p node_count max_nodes) [
+             | Err e ↦ StepOut.fail e
+             | Ok _ ↦
+               let stk' = take (length stack - 1) stack in
+               cond (eqb (length stk') 0) (StepOut.done (p + 1)) (StepOut.cont (p + 1) 1 stk' (node_count + 1))
+           ])
+           (cond (eqb b 34)
+             (elim (spec_scan_string input p) [
+               | Err e ↦ StepOut.fail e
+               | Ok next ↦
+                 elim (spec_bump node_count max_nodes p) [
+                   | Err e ↦ StepOut.fail e
+                   | Ok _ ↦ StepOut.cont next 5 stack (node_count + 1)
+                 ]
+             ])
+             (StepOut.fail (mk_err 2 p))))
+         (cond (eqb state 5)
+           (cond (eqb b 58) (StepOut.cont (p + 1) 0 stack node_count) (StepOut.fail (mk_err 2 p)))
+           (cond (eqb (length stack) 0)
+             (StepOut.done p)
+             (let is_obj = get_or stack (length stack - 1) false in
+              cond is_obj
+                (cond (eqb b 44) (StepOut.cont (p + 1) 4 stack node_count)
+                  (cond (eqb b 125)
+                    (elim (spec_close_container stack true p node_count max_nodes) [
+                      | Err e ↦ StepOut.fail e
+                      | Ok _ ↦
+                        let stk' = take (length stack - 1) stack in
+                        cond (eqb (length stk') 0) (StepOut.done (p + 1)) (StepOut.cont (p + 1) 1 stk' (node_count + 1))
+                    ])
+                    (StepOut.fail (mk_err 2 p))))
+                (cond (eqb b 44) (StepOut.cont (p + 1) 0 stack node_count)
+                  (cond (eqb b 93)
+                    (elim (spec_close_container stack false p node_count max_nodes) [
+                      | Err e ↦ StepOut.fail e
+                      | Ok _ ↦
+                        let stk' = take (length stack - 1) stack in
+                        cond (eqb (length stk') 0) (StepOut.done (p + 1)) (StepOut.cont (p + 1) 1 stk' (node_count + 1))
+                    ])
+                    (StepOut.fail (mk_err 2 p)))))))))
+
+unfoldable pub spec_run_fuel :
+  List ℕ → ℕ → ℕ → ℕ → ℕ → List Bool → ℕ → ℕ → Result ⊤ types-JsonError
+spec_run_fuel input max_d max_n pos st stk nc zero = Err (mk_err 1 (length input))
+spec_run_fuel input max_d max_n pos st stk nc (suc fuel) =
+  elim (spec_step input max_d max_n pos st stk nc) [
+    | StepOut.fail e ↦ Err e
+    | StepOut.done end_pos ↦ spec_finish_ws input end_pos
+    | StepOut.cont next_pos next_st next_stk next_nc ↦
+      spec_run_fuel input max_d max_n next_pos next_st next_stk next_nc fuel
+  ]
+
+abbrev pub spec_run :
+  List ℕ → ℕ → ℕ → ℕ → ℕ → List Bool → ℕ → Result ⊤ types-JsonError
+spec_run input max_d max_n pos st stk nc =
+  spec_run_fuel input max_d max_n pos st stk nc (suc (length input - pos))
+
+abbrev pub spec_eval : List ℕ → types-ParseLimits → Result ⊤ types-JsonError
+spec_eval input limits =
+  spec_run input limits.max_depth limits.max_nodes 0 0 [] 0

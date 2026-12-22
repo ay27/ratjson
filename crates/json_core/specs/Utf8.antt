@@ -1,0 +1,78 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌<◌,
+    ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+-- Unicode scalar value: U+0000..=U+D7FF or U+E000..=U+10FFFF.
+abbrev pub valid_scalar : ℕ → Type 0
+valid_scalar cp = (cp ≤ 0x10FFFF) × ((cp < 0xD800) ⊎ (0xDFFF < cp))
+
+-- Strict RFC 3629 byte-sequence predicates (Section 4 grammar).
+abbrev pub is_utf8_cont_b : ℕ → Bool
+is_utf8_cont_b b = leb 0x80 b && leb b 0xBF
+
+abbrev pub valid_utf8_1b : ℕ → Bool
+valid_utf8_1b b0 = leb b0 0x7F
+
+abbrev pub valid_utf8_2b : ℕ → ℕ → Bool
+valid_utf8_2b b0 b1 = leb 0xC2 b0 && leb b0 0xDF && is_utf8_cont_b b1
+
+abbrev pub valid_utf8_3b : ℕ → ℕ → ℕ → Bool
+valid_utf8_3b b0 b1 b2 =
+  is_utf8_cont_b b2
+  && ((eqb b0 0xE0 && leb 0xA0 b1 && leb b1 0xBF)
+      || (leb 0xE1 b0 && leb b0 0xEC && is_utf8_cont_b b1)
+      || (eqb b0 0xED && leb 0x80 b1 && leb b1 0x9F)
+      || (leb 0xEE b0 && leb b0 0xEF && is_utf8_cont_b b1))
+
+abbrev pub valid_utf8_4b : ℕ → ℕ → ℕ → ℕ → Bool
+valid_utf8_4b b0 b1 b2 b3 =
+  is_utf8_cont_b b2 && is_utf8_cont_b b3
+  && ((eqb b0 0xF0 && leb 0x90 b1 && leb b1 0xBF)
+      || (leb 0xF1 b0 && leb b0 0xF3 && is_utf8_cont_b b1)
+      || (eqb b0 0xF4 && leb 0x80 b1 && leb b1 0x8F))
+
+-- Strict RFC 3629 Section 4 UTF-8 DFA states.
+pub data Utf8State : Type 0 where
+  s0 : Utf8State
+  c1 : Utf8State
+  c2 : Utf8State
+  c3 : Utf8State
+  e0 : Utf8State
+  ed : Utf8State
+  f0 : Utf8State
+  f4 : Utf8State
+
+abbrev pub is_s0 : Utf8State → Bool
+is_s0 Utf8State.s0 = true
+is_s0 _ = false
+
+abbrev pub utf8_step : Utf8State → ℕ → Option Utf8State
+utf8_step Utf8State.s0 b =
+  cond (leb b 0x7F) (Some Utf8State.s0)
+    (cond (leb 0xC2 b && leb b 0xDF) (Some Utf8State.c1)
+      (cond (eqb b 0xE0) (Some Utf8State.e0)
+        (cond ((leb 0xE1 b && leb b 0xEC) || (leb 0xEE b && leb b 0xEF)) (Some Utf8State.c2)
+          (cond (eqb b 0xED) (Some Utf8State.ed)
+            (cond (eqb b 0xF0) (Some Utf8State.f0)
+              (cond (leb 0xF1 b && leb b 0xF3) (Some Utf8State.c3)
+                (cond (eqb b 0xF4) (Some Utf8State.f4) None)))))))
+utf8_step Utf8State.c1 b = cond (is_utf8_cont_b b) (Some Utf8State.s0) None
+utf8_step Utf8State.c2 b = cond (is_utf8_cont_b b) (Some Utf8State.c1) None
+utf8_step Utf8State.c3 b = cond (is_utf8_cont_b b) (Some Utf8State.c2) None
+utf8_step Utf8State.e0 b = cond (leb 0xA0 b && leb b 0xBF) (Some Utf8State.c1) None
+utf8_step Utf8State.ed b = cond (leb 0x80 b && leb b 0x9F) (Some Utf8State.c1) None
+utf8_step Utf8State.f0 b = cond (leb 0x90 b && leb b 0xBF) (Some Utf8State.c2) None
+utf8_step Utf8State.f4 b = cond (leb 0x80 b && leb b 0x8F) (Some Utf8State.c2) None
+
+-- Strict RFC 3629 UTF-8 validity over an arbitrary byte list.
+unfoldable pub utf8_dfa : Utf8State → List ℕ → Bool
+utf8_dfa st [] = is_s0 st
+utf8_dfa st (b ∷ rest) =
+  elim (utf8_step st b) [
+    | None ↦ false
+    | Some next ↦ utf8_dfa next rest
+  ]
+
+abbrev pub valid_utf8 : List ℕ → Type 0
+valid_utf8 bytes = utf8_dfa Utf8State.s0 bytes ≡ true

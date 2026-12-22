@@ -6,6 +6,13 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use get_elem?
 
+pub mod Swar
+pub from Swar use *
+pub mod Utf8
+pub from Utf8 use *
+pub mod Parser
+pub from Parser use *
+
 abbrev pub valid_node : ℕ → ℕ → types-TapeNode → Type 0
 valid_node input_len node_count n =
   (n.start ≤ n.end)

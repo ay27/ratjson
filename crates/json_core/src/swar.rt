@@ -3,6 +3,9 @@
 //! All byte-lane predicates are borrow-free (exact per byte lane, zero false positives or
 //! false negatives) and use only safe bounds-checked `u64::from_le_bytes` loads.
 
+ghost { use Rattle.json_core.specs.Swar as swar_spec };
+ghost { from native.List use get_elem? };
+
 const HI: u64 = 0x8080_8080_8080_8080;
 const MASK7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 const ADD_LT20: u64 = 0x6060_6060_6060_6060;
@@ -16,21 +19,36 @@ const SPLAT_BSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
 
 /// Borrow-free lane mask: sets bit 7 (`0x80`) in every byte lane that equals `0x00`.
 #[total]
-fn eq_zero_lanes(x: u64) -> u64 {
+fn eq_zero_lanes(x: u64) -> u64
+    ensures lanes {
+        (lane : ℕ) → lane < 8 →
+            swar_spec.byte_of result lane ≡ cond (eqb (swar_spec.byte_of x lane) 0) 128 0
+    }
+{
     let nz = x | (x & MASK7F).wrapping_add(MASK7F);
     (!nz) & HI
 }
 
 /// Borrow-free lane mask: sets bit 7 (`0x80`) in every byte lane that equals `splat & 0xFF`.
 #[total]
-fn eq_byte_lanes(w: u64, splat: u64) -> u64 {
+fn eq_byte_lanes(w: u64, splat: u64) -> u64
+    ensures lanes {
+        (lane : ℕ) → lane < 8 →
+            swar_spec.byte_of result lane ≡ cond (eqb (swar_spec.byte_of w lane) (swar_spec.byte_of splat lane)) 128 0
+    }
+{
     eq_zero_lanes(w ^ splat)
 }
 
 /// Returns a lane mask with bit 7 set for every byte that is NOT RFC 8259 whitespace
 /// (`0x20`, `0x09`, `0x0A`, `0x0D`).
 #[total]
-fn non_ws_lanes(w: u64) -> u64 {
+fn non_ws_lanes(w: u64) -> u64
+    ensures lanes {
+        (lane : ℕ) → lane < 8 →
+            swar_spec.byte_of result lane ≡ cond (not (swar_spec.is_ws_byte (swar_spec.byte_of w lane))) 128 0
+    }
+{
     let is_ws = eq_byte_lanes(w, SPLAT_SPACE)
         | eq_byte_lanes(w, SPLAT_TAB)
         | eq_byte_lanes(w, SPLAT_LF)
@@ -41,7 +59,12 @@ fn non_ws_lanes(w: u64) -> u64 {
 /// Returns a lane mask with bit 7 set for every byte requiring slow-path handling inside a
 /// JSON string: `< 0x20`, `>= 0x80`, `b'"'`, or `b'\\'`.
 #[total]
-fn special_string_lanes(w: u64) -> u64 {
+fn special_string_lanes(w: u64) -> u64
+    ensures lanes {
+        (lane : ℕ) → lane < 8 →
+            swar_spec.byte_of result lane ≡ cond (not (swar_spec.is_plain_str_byte (swar_spec.byte_of w lane))) 128 0
+    }
+{
     let lt_20 = (!((w & MASK7F).wrapping_add(ADD_LT20))) & HI;
     let non_ascii = w & HI;
     let quote = eq_byte_lanes(w, SPLAT_QUOTE);
@@ -49,11 +72,32 @@ fn special_string_lanes(w: u64) -> u64 {
     (lt_20 | non_ascii | quote | bslash) & HI
 }
 
+/// Returns a lane mask with bit 7 set for every byte requiring slow-path handling inside
+/// `unescape_string`: `< 0x20`, `>= 0x80`, or `b'\\'`.
+#[inline(always)]
+#[total]
+fn special_unescape_lanes(w: u64) -> u64
+    ensures lanes {
+        (lane : ℕ) → lane < 8 →
+            swar_spec.byte_of result lane ≡ cond (not (swar_spec.is_plain_unesc_byte (swar_spec.byte_of w lane))) 128 0
+    }
+{
+    let lt_20 = (!((w & MASK7F).wrapping_add(ADD_LT20))) & HI;
+    let non_ascii = w & HI;
+    let bslash = eq_byte_lanes(w, SPLAT_BSLASH);
+    (lt_20 | non_ascii | bslash) & HI
+}
+
 /// Returns the index (`0..=7`) of the lowest byte lane whose bit 7 is set in `mask`.
 /// If `mask == 0`, returns `7`.
 #[total]
 fn first_hi_byte(mask: u64) -> usize
     ensures bounded { result < 8 }
+    ensures first_nonzero {
+        mask ≢ 0 →
+            ((j : ℕ) → j < result → swar_spec.byte_of mask j ≡ 0)
+            × (swar_spec.byte_of mask result ≢ 0)
+    }
 {
     if (mask & 0x0000_0000_FFFF_FFFF) != 0 {
         if (mask & 0x0000_0000_0000_FFFF) != 0 {
@@ -83,6 +127,10 @@ fn first_hi_byte(mask: u64) -> usize
 #[total]
 fn load_u64_le(input: &[u8], pos: usize) -> u64
     requires in_bounds { pos + 8 ≤ length input.now }
+    ensures lanes {
+        (lane : ℕ) → lane < 8 →
+            get_elem? input.now (pos + lane) ≡ Some (swar_spec.byte_of result lane)
+    }
 {
     u64::from_le_bytes([
         input[pos],
@@ -97,7 +145,9 @@ fn load_u64_le(input: &[u8], pos: usize) -> u64
 }
 
 #[total]
-pub(crate) fn is_ws(b: u8) -> bool {
+pub(crate) fn is_ws(b: u8) -> bool
+    ensures spec { result ≡ swar_spec.is_ws_byte b }
+{
     b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
 }
 
@@ -106,6 +156,8 @@ pub(crate) fn is_ws(b: u8) -> bool {
 pub(crate) fn skip_ws(input: &[u8], mut pos: usize) -> usize
     requires pos_le { pos ≤ length input.now }
     ensures mono { (pos ≤ result) × (result ≤ length input.now) }
+    ensures twin { swar_spec.scan_twin_spec swar_spec.is_ws_byte input.now pos result }
+    ensures scalar_eq { result ≡ swar_spec.scan_while swar_spec.is_ws_byte input.now pos }
 {
     let len = input.len();
     while len - pos >= 8 {
@@ -128,6 +180,8 @@ pub(crate) fn skip_ws(input: &[u8], mut pos: usize) -> usize
 pub(crate) fn skip_plain_string(input: &[u8], mut pos: usize) -> usize
     requires pos_le { pos ≤ length input.now }
     ensures mono { (pos ≤ result) × (result ≤ length input.now) }
+    ensures twin { swar_spec.scan_twin_spec swar_spec.is_plain_str_byte input.now pos result }
+    ensures scalar_eq { result ≡ swar_spec.scan_while swar_spec.is_plain_str_byte input.now pos }
 {
     let len = input.len();
     while len - pos >= 8 {
@@ -154,14 +208,13 @@ pub(crate) fn skip_plain_string(input: &[u8], mut pos: usize) -> usize
 pub(crate) fn skip_plain_unescape(input: &[u8], mut pos: usize) -> usize
     requires pos_le { pos ≤ length input.now }
     ensures mono { (pos ≤ result) × (result ≤ length input.now) }
+    ensures twin { swar_spec.scan_twin_spec swar_spec.is_plain_unesc_byte input.now pos result }
+    ensures scalar_eq { result ≡ swar_spec.scan_while swar_spec.is_plain_unesc_byte input.now pos }
 {
     let len = input.len();
     while len - pos >= 8 {
         let w = load_u64_le(input, pos);
-        let lt_20 = (!((w & MASK7F).wrapping_add(ADD_LT20))) & HI;
-        let non_ascii = w & HI;
-        let bslash = eq_byte_lanes(w, SPLAT_BSLASH);
-        let spec = (lt_20 | non_ascii | bslash) & HI;
+        let spec = special_unescape_lanes(w);
         if spec != 0 {
             return pos + first_hi_byte(spec);
         }

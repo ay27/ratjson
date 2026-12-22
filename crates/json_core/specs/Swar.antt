@@ -1,0 +1,49 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, leb, length, ltb, not, true, ℕ, ◌%◌, ◌&&◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+
+-- Byte lane `lane` (`0..7`) of a little-endian 64-bit word `w`.
+abbrev pub byte_of : ℕ → ℕ → ℕ
+byte_of w lane = w / 2 ^ (8 * lane) % 256
+
+-- Pure byte predicates matching `swar.rt` scalar loops.
+abbrev pub is_ws_byte : ℕ → Bool
+is_ws_byte b = eqb b 32 || eqb b 9 || eqb b 10 || eqb b 13
+
+abbrev pub is_plain_str_byte : ℕ → Bool
+is_plain_str_byte b = leb 32 b && ltb b 128 && not (eqb b 34) && not (eqb b 92)
+
+abbrev pub is_plain_unesc_byte : ℕ → Bool
+is_plain_unesc_byte b = leb 32 b && ltb b 128 && not (eqb b 92)
+
+-- Every byte in `xs[lo..hi)` satisfies `pred`.
+abbrev pub all_satisfy : (ℕ → Bool) → List ℕ → ℕ → ℕ → Type 0
+all_satisfy pred xs lo hi =
+  (i : ℕ) → (b : ℕ) → lo ≤ i → i < hi → get_elem? xs i ≡ Some b → pred b ≡ true
+
+-- If `pos` is in bounds, `xs[pos]` does not satisfy `pred`.
+abbrev pub stops_at : (ℕ → Bool) → List ℕ → ℕ → Type 0
+stops_at pred xs pos =
+  (b : ℕ) → get_elem? xs pos ≡ Some b → pred b ≡ false
+
+-- Functional specification of a greedy prefix scanner starting at `start`.
+abbrev pub scan_twin_spec : (ℕ → Bool) → List ℕ → ℕ → ℕ → Type 0
+scan_twin_spec pred xs start end =
+  (start ≤ end)
+  × (end ≤ length xs)
+  × all_satisfy pred xs start end
+  × stops_at pred xs end
+
+-- Naive 1-byte scalar loop (fuel-bounded by `length xs - start`).
+unfoldable pub scan_while_fuel : (ℕ → Bool) → List ℕ → ℕ → ℕ → ℕ
+scan_while_fuel pred xs pos zero = pos
+scan_while_fuel pred xs pos (suc fuel) =
+  elim (get_elem? xs pos) [
+    | None ↦ pos
+    | Some b ↦ cond (pred b) (scan_while_fuel pred xs (suc pos) fuel) pos
+  ]
+
+abbrev pub scan_while : (ℕ → Bool) → List ℕ → ℕ → ℕ
+scan_while pred xs pos = scan_while_fuel pred xs pos (length xs - pos)

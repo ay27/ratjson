@@ -13,6 +13,9 @@ use crate::types::{
 };
 use crate::utf8::{validate_escape, validate_utf8_multibyte};
 
+ghost { use Rattle.json_core.specs.Swar as swar_spec };
+ghost { use Rattle.json_core.specs.Parser as parser_spec };
+
 const ST_VALUE: u8 = 0;
 const ST_AFTER_VALUE: u8 = 1;
 const ST_ARR_VAL_OR_END: u8 = 2;
@@ -42,9 +45,42 @@ struct NumSpan {
     flags: u8,
 }
 
+#[derive(Clone, Copy, Drop)]
+struct ValidateStepOut {
+    done: bool,
+    pos: usize,
+    state: u8,
+    node_count: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct ParseStepOut {
+    done: bool,
+    pos: usize,
+    state: u8,
+    max_depth: usize,
+}
+
 #[total]
-fn is_digit(b: u8) -> bool {
+fn is_digit(b: u8) -> bool
+    ensures spec { result ≡ parser_spec.is_digit_byte b }
+{
     b >= b'0' && b <= b'9'
+}
+
+#[inline(always)]
+#[total]
+fn skip_digits(input: &[u8], mut cur: usize) -> usize
+    requires cur_le { cur ≤ length input.now }
+    ensures mono { (cur ≤ result) × (result ≤ length input.now) }
+    ensures twin { swar_spec.scan_twin_spec parser_spec.is_digit_byte input.now cur result }
+    ensures scalar_eq { result ≡ swar_spec.scan_while parser_spec.is_digit_byte input.now cur }
+{
+    let len = input.len();
+    while cur < len && is_digit(input[cur]) {
+        cur += 1;
+    }
+    cur
 }
 
 /// Scans a JSON string starting at `pos` (where `input[pos] == b'"'`).
@@ -57,6 +93,9 @@ fn scan_string(input: &[u8], pos: usize) -> Result<StringSpan, JsonError>
             × (s.inner_end ≤ length input.now)
             × (pos < s.next)
             × (s.next ≤ length input.now)
+    }
+    ensures spec_eq {
+        parser_spec.map_ok (λ s. s.next) result ≡ parser_spec.spec_scan_string input.now pos
     }
 {
     let len = input.len();
@@ -99,6 +138,9 @@ fn scan_number(input: &[u8], pos: usize) -> Result<NumSpan, JsonError>
             × (s.end ≤ length input.now)
             × (pos < s.end)
     }
+    ensures spec_eq {
+        parser_spec.map_ok (λ s. s.end) result ≡ parser_spec.spec_scan_number input.now pos
+    }
 {
     let len = input.len();
     let mut cur = pos;
@@ -118,10 +160,7 @@ fn scan_number(input: &[u8], pos: usize) -> Result<NumSpan, JsonError>
             return Err(JsonError::new(ERR_INVALID_NUMBER, cur));
         }
     } else if first_digit >= b'1' && first_digit <= b'9' {
-        cur += 1;
-        while cur < len && is_digit(input[cur]) {
-            cur += 1;
-        }
+        cur = skip_digits(input, cur + 1);
     } else {
         return Err(JsonError::new(ERR_INVALID_NUMBER, cur));
     }
@@ -132,9 +171,7 @@ fn scan_number(input: &[u8], pos: usize) -> Result<NumSpan, JsonError>
         if cur >= len || !is_digit(input[cur]) {
             return Err(JsonError::new(ERR_INVALID_NUMBER, cur));
         }
-        while cur < len && is_digit(input[cur]) {
-            cur += 1;
-        }
+        cur = skip_digits(input, cur);
     }
 
     if cur < len && (input[cur] == b'e' || input[cur] == b'E') {
@@ -146,9 +183,7 @@ fn scan_number(input: &[u8], pos: usize) -> Result<NumSpan, JsonError>
         if cur >= len || !is_digit(input[cur]) {
             return Err(JsonError::new(ERR_INVALID_NUMBER, cur));
         }
-        while cur < len && is_digit(input[cur]) {
-            cur += 1;
-        }
+        cur = skip_digits(input, cur);
     }
 
     Ok(NumSpan {
@@ -162,6 +197,7 @@ fn scan_number(input: &[u8], pos: usize) -> Result<NumSpan, JsonError>
 fn match_true(input: &[u8], pos: usize) -> Result<usize, JsonError>
     requires in_bounds { pos < length input.now }
     ensures advances { (next : _) → result ≡ Ok next → (pos < next) × (next ≤ length input.now) }
+    ensures spec_eq { result ≡ parser_spec.spec_match_true input.now pos }
 {
     let len = input.len();
     let rem = len - pos;
@@ -191,6 +227,7 @@ fn match_true(input: &[u8], pos: usize) -> Result<usize, JsonError>
 fn match_false(input: &[u8], pos: usize) -> Result<usize, JsonError>
     requires in_bounds { pos < length input.now }
     ensures advances { (next : _) → result ≡ Ok next → (pos < next) × (next ≤ length input.now) }
+    ensures spec_eq { result ≡ parser_spec.spec_match_false input.now pos }
 {
     let len = input.len();
     let rem = len - pos;
@@ -221,6 +258,7 @@ fn match_false(input: &[u8], pos: usize) -> Result<usize, JsonError>
 fn match_null(input: &[u8], pos: usize) -> Result<usize, JsonError>
     requires in_bounds { pos < length input.now }
     ensures advances { (next : _) → result ≡ Ok next → (pos < next) × (next ≤ length input.now) }
+    ensures spec_eq { result ≡ parser_spec.spec_match_null input.now pos }
 {
     let len = input.len();
     let rem = len - pos;
@@ -247,7 +285,12 @@ fn match_null(input: &[u8], pos: usize) -> Result<usize, JsonError>
 }
 
 #[total]
-fn bump_node_count(count: &mut usize, max_nodes: usize, pos: usize) -> Result<(), JsonError> {
+fn bump_node_count(count: &mut usize, max_nodes: usize, pos: usize) -> Result<(), JsonError>
+    ensures spec_bump {
+        (result ≡ parser_spec.spec_bump count.old max_nodes pos)
+        × (result ≡ Ok tt → count.new ≡ count.old + 1)
+    }
+{
     if *count >= max_nodes {
         return Err(JsonError::new(ERR_NODE_LIMIT, pos));
     }
@@ -263,6 +306,7 @@ fn scan_scalar_only(
 ) -> Result<usize, JsonError>
     requires in_bounds { pos < length input.now }
     ensures advances { (next : _) → result ≡ Ok next → (pos < next) × (next ≤ length input.now) }
+    ensures spec_eq { result ≡ parser_spec.spec_scan_scalar input.now pos b }
 {
     if b == b'"' {
         let sp = scan_string(input, pos)?;
@@ -281,9 +325,146 @@ fn scan_scalar_only(
     }
 }
 
+#[inline(always)]
+#[total]
+fn validate_step(
+    input: &[u8],
+    limits: ParseLimits,
+    pos_in: usize,
+    state_in: u8,
+    stack: &mut Vec<bool>,
+    mut node_count: usize,
+) -> Result<ValidateStepOut, JsonError>
+    requires pos_le { pos_in ≤ length input.now }
+    ensures step_ok {
+        (o : _) → result ≡ Ok o →
+            (o.pos ≤ length input.now)
+            × (o.done ≡ false →
+                (pos_in < o.pos)
+                × (parser_spec.spec_step input.now limits.max_depth limits.max_nodes pos_in state_in stack.old node_count
+                   ≡ parser_spec.StepOut.cont o.pos o.state stack.new o.node_count))
+            × (o.done ≡ true →
+                parser_spec.spec_step input.now limits.max_depth limits.max_nodes pos_in state_in stack.old node_count
+                ≡ parser_spec.StepOut.done o.pos)
+    }
+    ensures step_err {
+        (e : _) → result ≡ Err e →
+            parser_spec.spec_step input.now limits.max_depth limits.max_nodes pos_in state_in stack.old node_count
+            ≡ parser_spec.StepOut.fail e
+    }
+{
+    let len = input.len();
+    let pos = skip_ws(input, pos_in);
+    if pos >= len {
+        return Err(JsonError::new(ERR_UNEXPECTED_EOF, pos));
+    }
+    let b = input[pos];
+
+    if state_in == ST_VALUE || state_in == ST_ARR_VAL_OR_END {
+        if state_in == ST_ARR_VAL_OR_END && b == b']' {
+            let top = match stack.pop() {
+                Some(is_obj) => is_obj,
+                None => return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos)),
+            };
+            if top {
+                return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
+            }
+            bump_node_count(&mut node_count, limits.max_nodes, pos)?;
+            let next_pos = pos + 1;
+            if stack.is_empty() {
+                return Ok(ValidateStepOut { done: true, pos: next_pos, state: state_in, node_count });
+            }
+            Ok(ValidateStepOut { done: false, pos: next_pos, state: ST_AFTER_VALUE, node_count })
+        } else if b == b'{' {
+            if stack.len() >= limits.max_depth {
+                return Err(JsonError::new(ERR_DEPTH_LIMIT, pos));
+            }
+            bump_node_count(&mut node_count, limits.max_nodes, pos)?;
+            stack.push(true);
+            Ok(ValidateStepOut { done: false, pos: pos + 1, state: ST_OBJ_KEY_OR_END, node_count })
+        } else if b == b'[' {
+            if stack.len() >= limits.max_depth {
+                return Err(JsonError::new(ERR_DEPTH_LIMIT, pos));
+            }
+            bump_node_count(&mut node_count, limits.max_nodes, pos)?;
+            stack.push(false);
+            Ok(ValidateStepOut { done: false, pos: pos + 1, state: ST_ARR_VAL_OR_END, node_count })
+        } else {
+            let next = scan_scalar_only(input, pos, b)?;
+            bump_node_count(&mut node_count, limits.max_nodes, pos)?;
+            if stack.is_empty() {
+                return Ok(ValidateStepOut { done: true, pos: next, state: state_in, node_count });
+            }
+            Ok(ValidateStepOut { done: false, pos: next, state: ST_AFTER_VALUE, node_count })
+        }
+    } else if state_in == ST_OBJ_KEY_OR_END || state_in == ST_OBJ_KEY {
+        if state_in == ST_OBJ_KEY_OR_END && b == b'}' {
+            let top = match stack.pop() {
+                Some(is_obj) => is_obj,
+                None => return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos)),
+            };
+            if !top {
+                return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
+            }
+            bump_node_count(&mut node_count, limits.max_nodes, pos)?;
+            let next_pos = pos + 1;
+            if stack.is_empty() {
+                return Ok(ValidateStepOut { done: true, pos: next_pos, state: state_in, node_count });
+            }
+            Ok(ValidateStepOut { done: false, pos: next_pos, state: ST_AFTER_VALUE, node_count })
+        } else if b == b'"' {
+            let sp = scan_string(input, pos)?;
+            bump_node_count(&mut node_count, limits.max_nodes, pos)?;
+            Ok(ValidateStepOut { done: false, pos: sp.next, state: ST_OBJ_COLON, node_count })
+        } else {
+            Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos))
+        }
+    } else if state_in == ST_OBJ_COLON {
+        if b != b':' {
+            return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
+        }
+        Ok(ValidateStepOut { done: false, pos: pos + 1, state: ST_VALUE, node_count })
+    } else {
+        // ST_AFTER_VALUE
+        if stack.is_empty() {
+            return Ok(ValidateStepOut { done: true, pos, state: state_in, node_count });
+        }
+        let is_obj = stack[stack.len() - 1];
+        if is_obj {
+            if b == b',' {
+                Ok(ValidateStepOut { done: false, pos: pos + 1, state: ST_OBJ_KEY, node_count })
+            } else if b == b'}' {
+                let _ = stack.pop();
+                bump_node_count(&mut node_count, limits.max_nodes, pos)?;
+                let next_pos = pos + 1;
+                if stack.is_empty() {
+                    return Ok(ValidateStepOut { done: true, pos: next_pos, state: state_in, node_count });
+                }
+                Ok(ValidateStepOut { done: false, pos: next_pos, state: ST_AFTER_VALUE, node_count })
+            } else {
+                Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos))
+            }
+        } else if b == b',' {
+            Ok(ValidateStepOut { done: false, pos: pos + 1, state: ST_VALUE, node_count })
+        } else if b == b']' {
+            let _ = stack.pop();
+            bump_node_count(&mut node_count, limits.max_nodes, pos)?;
+            let next_pos = pos + 1;
+            if stack.is_empty() {
+                return Ok(ValidateStepOut { done: true, pos: next_pos, state: state_in, node_count });
+            }
+            Ok(ValidateStepOut { done: false, pos: next_pos, state: ST_AFTER_VALUE, node_count })
+        } else {
+            Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos))
+        }
+    }
+}
+
 /// Validates RFC 8259 JSON without constructing a `Tape` (zero `TapeNode` allocation).
 #[total]
-pub fn validate_with_limits(input: &[u8], limits: ParseLimits) -> Result<(), JsonError> {
+pub fn validate_with_limits(input: &[u8], limits: ParseLimits) -> Result<(), JsonError>
+    ensures refines_spec { result ≡ parser_spec.spec_eval input.now limits }
+{
     let len = input.len();
     let mut pos: usize = 0;
     let mut state: u8 = ST_VALUE;
@@ -291,115 +472,12 @@ pub fn validate_with_limits(input: &[u8], limits: ParseLimits) -> Result<(), Jso
     let mut node_count: usize = 0;
 
     while pos <= len {
-        pos = skip_ws(input, pos);
-        if pos >= len {
-            return Err(JsonError::new(ERR_UNEXPECTED_EOF, pos));
-        }
-        let b = input[pos];
-
-        if state == ST_VALUE || state == ST_ARR_VAL_OR_END {
-            if state == ST_ARR_VAL_OR_END && b == b']' {
-                let top = match stack.pop() {
-                    Some(is_obj) => is_obj,
-                    None => return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos)),
-                };
-                if top {
-                    return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
-                }
-                bump_node_count(&mut node_count, limits.max_nodes, pos)?;
-                pos += 1;
-                if stack.is_empty() {
-                    break;
-                }
-                state = ST_AFTER_VALUE;
-            } else if b == b'{' {
-                if stack.len() >= limits.max_depth {
-                    return Err(JsonError::new(ERR_DEPTH_LIMIT, pos));
-                }
-                bump_node_count(&mut node_count, limits.max_nodes, pos)?;
-                stack.push(true);
-                pos += 1;
-                state = ST_OBJ_KEY_OR_END;
-            } else if b == b'[' {
-                if stack.len() >= limits.max_depth {
-                    return Err(JsonError::new(ERR_DEPTH_LIMIT, pos));
-                }
-                bump_node_count(&mut node_count, limits.max_nodes, pos)?;
-                stack.push(false);
-                pos += 1;
-                state = ST_ARR_VAL_OR_END;
-            } else {
-                bump_node_count(&mut node_count, limits.max_nodes, pos)?;
-                pos = scan_scalar_only(input, pos, b)?;
-                if stack.is_empty() {
-                    break;
-                }
-                state = ST_AFTER_VALUE;
-            }
-        } else if state == ST_OBJ_KEY_OR_END || state == ST_OBJ_KEY {
-            if state == ST_OBJ_KEY_OR_END && b == b'}' {
-                let top = match stack.pop() {
-                    Some(is_obj) => is_obj,
-                    None => return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos)),
-                };
-                if !top {
-                    return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
-                }
-                bump_node_count(&mut node_count, limits.max_nodes, pos)?;
-                pos += 1;
-                if stack.is_empty() {
-                    break;
-                }
-                state = ST_AFTER_VALUE;
-            } else if b == b'"' {
-                bump_node_count(&mut node_count, limits.max_nodes, pos)?;
-                let sp = scan_string(input, pos)?;
-                pos = sp.next;
-                state = ST_OBJ_COLON;
-            } else {
-                return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
-            }
-        } else if state == ST_OBJ_COLON {
-            if b != b':' {
-                return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
-            }
-            pos += 1;
-            state = ST_VALUE;
-        } else {
-            // ST_AFTER_VALUE
-            if stack.is_empty() {
-                break;
-            }
-            let is_obj = stack[stack.len() - 1];
-            if is_obj {
-                if b == b',' {
-                    pos += 1;
-                    state = ST_OBJ_KEY;
-                } else if b == b'}' {
-                    let _ = stack.pop();
-                    bump_node_count(&mut node_count, limits.max_nodes, pos)?;
-                    pos += 1;
-                    if stack.is_empty() {
-                        break;
-                    }
-                    state = ST_AFTER_VALUE;
-                } else {
-                    return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
-                }
-            } else if b == b',' {
-                pos += 1;
-                state = ST_VALUE;
-            } else if b == b']' {
-                let _ = stack.pop();
-                bump_node_count(&mut node_count, limits.max_nodes, pos)?;
-                pos += 1;
-                if stack.is_empty() {
-                    break;
-                }
-                state = ST_AFTER_VALUE;
-            } else {
-                return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
-            }
+        let step = validate_step(input, limits, pos, state, &mut stack, node_count)?;
+        pos = step.pos;
+        state = step.state;
+        node_count = step.node_count;
+        if step.done {
+            break;
         }
     }
 
@@ -435,6 +513,9 @@ fn push_node(
     ensures err_post {
         (e : _) → result ≡ Err e →
             (nodes.new ≡ nodes.old)
+    }
+    ensures spec_bump {
+        parser_spec.erase_ok result ≡ parser_spec.spec_bump (length nodes.old) max_nodes err_pos
     }
 {
     let idx = nodes.len();
@@ -479,7 +560,12 @@ fn patch_container(
 }
 
 #[total]
-fn increment_parent_count(stack: &mut Vec<ParseFrame>) {
+fn increment_parent_count(stack: &mut Vec<ParseFrame>)
+    ensures kinds_same {
+        parser_spec.map_bool (λ f. f.is_object) stack.new
+        ≡ parser_spec.map_bool (λ f. f.is_object) stack.old
+    }
+{
     let slen = stack.len();
     if slen > 0 {
         let top_idx = slen - 1;
@@ -503,6 +589,20 @@ fn close_container(
     requires close_ok { (close_pos ≤ close_end) × (close_end ≤ input_len) }
     ensures ok_post { specs.valid_nodes input_len nodes.new }
     ensures err_post { (e : _) → result ≡ Err e → specs.valid_nodes input_len nodes.new }
+    ensures spec_close {
+        result ≡ parser_spec.spec_close_container
+            (parser_spec.map_bool (λ f. f.is_object) stack.old)
+            expect_object
+            close_pos
+            (length nodes.old)
+            max_nodes
+    }
+    ensures ok_state {
+        result ≡ Ok tt →
+            (length nodes.new ≡ length nodes.old + 1)
+            × (parser_spec.map_bool (λ f. f.is_object) stack.new
+                ≡ take (length stack.old - 1) (parser_spec.map_bool (λ f. f.is_object) stack.old))
+    }
 {
     let frame = match stack.pop() {
         Some(f) => f,
@@ -554,6 +654,10 @@ fn parse_scalar_node(
     ensures err_post {
         (e : _) → result ≡ Err e →
             specs.valid_nodes (length input.now) nodes.new
+    }
+    ensures spec_step {
+        (result ≡ parser_spec.spec_step_scalar input.now pos b (length nodes.old) max_nodes)
+        × ((next : _) → result ≡ Ok next → length nodes.new ≡ length nodes.old + 1)
     }
 {
     let len = input.len();
@@ -612,10 +716,175 @@ fn parse_scalar_node(
     }
 }
 
+#[inline(always)]
+#[total]
+fn parse_step(
+    input: &[u8],
+    limits: ParseLimits,
+    nodes: &mut Vec<TapeNode>,
+    stack: &mut Vec<ParseFrame>,
+    pos_in: usize,
+    state_in: u8,
+    mut max_depth: usize,
+) -> Result<ParseStepOut, JsonError>
+    requires pos_le { pos_in ≤ length input.now }
+    requires nodes_ok { specs.valid_nodes (length input.now) nodes.old }
+    ensures nodes_ok { specs.valid_nodes (length input.now) nodes.new }
+    ensures step_ok {
+        (o : _) → result ≡ Ok o →
+            (o.pos ≤ length input.now)
+            × (o.done ≡ false →
+                (pos_in < o.pos)
+                × (parser_spec.spec_step input.now limits.max_depth limits.max_nodes pos_in state_in
+                    (parser_spec.map_bool (λ f. f.is_object) stack.old) (length nodes.old)
+                   ≡ parser_spec.StepOut.cont o.pos o.state
+                    (parser_spec.map_bool (λ f. f.is_object) stack.new) (length nodes.new)))
+            × (o.done ≡ true →
+                parser_spec.spec_step input.now limits.max_depth limits.max_nodes pos_in state_in
+                    (parser_spec.map_bool (λ f. f.is_object) stack.old) (length nodes.old)
+                ≡ parser_spec.StepOut.done o.pos)
+    }
+    ensures step_err {
+        (e : _) → result ≡ Err e →
+            parser_spec.spec_step input.now limits.max_depth limits.max_nodes pos_in state_in
+                (parser_spec.map_bool (λ f. f.is_object) stack.old) (length nodes.old)
+            ≡ parser_spec.StepOut.fail e
+    }
+{
+    let len = input.len();
+    let pos = skip_ws(input, pos_in);
+    if pos >= len {
+        return Err(JsonError::new(ERR_UNEXPECTED_EOF, pos));
+    }
+    let b = input[pos];
+
+    if state_in == ST_VALUE || state_in == ST_ARR_VAL_OR_END {
+        if state_in == ST_ARR_VAL_OR_END && b == b']' {
+            let next_pos = pos + 1;
+            close_container(nodes, stack, false, pos, next_pos, len, limits.max_nodes)?;
+            if stack.is_empty() {
+                return Ok(ParseStepOut { done: true, pos: next_pos, state: state_in, max_depth });
+            }
+            increment_parent_count(stack);
+            Ok(ParseStepOut { done: false, pos: next_pos, state: ST_AFTER_VALUE, max_depth })
+        } else if b == b'{' {
+            if stack.len() >= limits.max_depth {
+                return Err(JsonError::new(ERR_DEPTH_LIMIT, pos));
+            }
+            let cur_nlen = nodes.len();
+            let start_idx = push_node(
+                nodes,
+                TapeNode::new(TAG_OBJECT_START, 0, 0, pos, pos + 1, cur_nlen),
+                len,
+                limits.max_nodes,
+                pos,
+            )?;
+            stack.push(ParseFrame {
+                is_object: true,
+                start_idx,
+                count: 0,
+            });
+            if stack.len() > max_depth {
+                max_depth = stack.len();
+            }
+            Ok(ParseStepOut { done: false, pos: pos + 1, state: ST_OBJ_KEY_OR_END, max_depth })
+        } else if b == b'[' {
+            if stack.len() >= limits.max_depth {
+                return Err(JsonError::new(ERR_DEPTH_LIMIT, pos));
+            }
+            let cur_nlen = nodes.len();
+            let start_idx = push_node(
+                nodes,
+                TapeNode::new(TAG_ARRAY_START, 0, 0, pos, pos + 1, cur_nlen),
+                len,
+                limits.max_nodes,
+                pos,
+            )?;
+            stack.push(ParseFrame {
+                is_object: false,
+                start_idx,
+                count: 0,
+            });
+            if stack.len() > max_depth {
+                max_depth = stack.len();
+            }
+            Ok(ParseStepOut { done: false, pos: pos + 1, state: ST_ARR_VAL_OR_END, max_depth })
+        } else {
+            let next = parse_scalar_node(input, pos, b, nodes, limits.max_nodes)?;
+            if stack.is_empty() {
+                return Ok(ParseStepOut { done: true, pos: next, state: state_in, max_depth });
+            }
+            increment_parent_count(stack);
+            Ok(ParseStepOut { done: false, pos: next, state: ST_AFTER_VALUE, max_depth })
+        }
+    } else if state_in == ST_OBJ_KEY_OR_END || state_in == ST_OBJ_KEY {
+        if state_in == ST_OBJ_KEY_OR_END && b == b'}' {
+            let next_pos = pos + 1;
+            close_container(nodes, stack, true, pos, next_pos, len, limits.max_nodes)?;
+            if stack.is_empty() {
+                return Ok(ParseStepOut { done: true, pos: next_pos, state: state_in, max_depth });
+            }
+            increment_parent_count(stack);
+            Ok(ParseStepOut { done: false, pos: next_pos, state: ST_AFTER_VALUE, max_depth })
+        } else if b == b'"' {
+            let sp = scan_string(input, pos)?;
+            let _ = push_node(
+                nodes,
+                TapeNode::new(TAG_KEY, sp.flags, 0, sp.inner_start, sp.inner_end, 0),
+                len,
+                limits.max_nodes,
+                pos,
+            )?;
+            Ok(ParseStepOut { done: false, pos: sp.next, state: ST_OBJ_COLON, max_depth })
+        } else {
+            Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos))
+        }
+    } else if state_in == ST_OBJ_COLON {
+        if b != b':' {
+            return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
+        }
+        Ok(ParseStepOut { done: false, pos: pos + 1, state: ST_VALUE, max_depth })
+    } else {
+        // ST_AFTER_VALUE
+        if stack.is_empty() {
+            return Ok(ParseStepOut { done: true, pos, state: state_in, max_depth });
+        }
+        let is_obj = stack[stack.len() - 1].is_object;
+        if is_obj {
+            if b == b',' {
+                Ok(ParseStepOut { done: false, pos: pos + 1, state: ST_OBJ_KEY, max_depth })
+            } else if b == b'}' {
+                let next_pos = pos + 1;
+                close_container(nodes, stack, true, pos, next_pos, len, limits.max_nodes)?;
+                if stack.is_empty() {
+                    return Ok(ParseStepOut { done: true, pos: next_pos, state: state_in, max_depth });
+                }
+                increment_parent_count(stack);
+                Ok(ParseStepOut { done: false, pos: next_pos, state: ST_AFTER_VALUE, max_depth })
+            } else {
+                Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos))
+            }
+        } else if b == b',' {
+            Ok(ParseStepOut { done: false, pos: pos + 1, state: ST_VALUE, max_depth })
+        } else if b == b']' {
+            let next_pos = pos + 1;
+            close_container(nodes, stack, false, pos, next_pos, len, limits.max_nodes)?;
+            if stack.is_empty() {
+                return Ok(ParseStepOut { done: true, pos: next_pos, state: state_in, max_depth });
+            }
+            increment_parent_count(stack);
+            Ok(ParseStepOut { done: false, pos: next_pos, state: ST_AFTER_VALUE, max_depth })
+        } else {
+            Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos))
+        }
+    }
+}
+
 /// Parses RFC 8259 JSON into a flat `Tape` with explicit depth and node limits.
 #[total]
 pub fn parse_with_limits(input: &[u8], limits: ParseLimits) -> Result<Tape, JsonError>
     ensures valid { (t : _) → result ≡ Ok t → specs.valid_tape (length input.now) t }
+    ensures refines_spec { parser_spec.erase_ok result ≡ parser_spec.spec_eval input.now limits }
 {
     let len = input.len();
     let est = len / 4;
@@ -644,173 +913,12 @@ pub fn parse_with_limits(input: &[u8], limits: ParseLimits) -> Result<Tape, Json
     let mut max_depth: usize = 0;
 
     while pos <= len {
-        pos = skip_ws(input, pos);
-        if pos >= len {
-            return Err(JsonError::new(ERR_UNEXPECTED_EOF, pos));
-        }
-        let b = input[pos];
-
-        if state == ST_VALUE || state == ST_ARR_VAL_OR_END {
-            if state == ST_ARR_VAL_OR_END && b == b']' {
-                let close_pos = pos;
-                pos += 1;
-                close_container(
-                    &mut nodes,
-                    &mut stack,
-                    false,
-                    close_pos,
-                    pos,
-                    len,
-                    limits.max_nodes,
-                )?;
-                if stack.is_empty() {
-                    break;
-                }
-                increment_parent_count(&mut stack);
-                state = ST_AFTER_VALUE;
-            } else if b == b'{' {
-                if stack.len() >= limits.max_depth {
-                    return Err(JsonError::new(ERR_DEPTH_LIMIT, pos));
-                }
-                let cur_nlen = nodes.len();
-                let start_idx = push_node(
-                    &mut nodes,
-                    TapeNode::new(TAG_OBJECT_START, 0, 0, pos, pos + 1, cur_nlen),
-                    len,
-                    limits.max_nodes,
-                    pos,
-                )?;
-                stack.push(ParseFrame {
-                    is_object: true,
-                    start_idx,
-                    count: 0,
-                });
-                if stack.len() > max_depth {
-                    max_depth = stack.len();
-                }
-                pos += 1;
-                state = ST_OBJ_KEY_OR_END;
-            } else if b == b'[' {
-                if stack.len() >= limits.max_depth {
-                    return Err(JsonError::new(ERR_DEPTH_LIMIT, pos));
-                }
-                let cur_nlen = nodes.len();
-                let start_idx = push_node(
-                    &mut nodes,
-                    TapeNode::new(TAG_ARRAY_START, 0, 0, pos, pos + 1, cur_nlen),
-                    len,
-                    limits.max_nodes,
-                    pos,
-                )?;
-                stack.push(ParseFrame {
-                    is_object: false,
-                    start_idx,
-                    count: 0,
-                });
-                if stack.len() > max_depth {
-                    max_depth = stack.len();
-                }
-                pos += 1;
-                state = ST_ARR_VAL_OR_END;
-            } else {
-                pos = parse_scalar_node(input, pos, b, &mut nodes, limits.max_nodes)?;
-                if stack.is_empty() {
-                    break;
-                }
-                increment_parent_count(&mut stack);
-                state = ST_AFTER_VALUE;
-            }
-        } else if state == ST_OBJ_KEY_OR_END || state == ST_OBJ_KEY {
-            if state == ST_OBJ_KEY_OR_END && b == b'}' {
-                let close_pos = pos;
-                pos += 1;
-                close_container(
-                    &mut nodes,
-                    &mut stack,
-                    true,
-                    close_pos,
-                    pos,
-                    len,
-                    limits.max_nodes,
-                )?;
-                if stack.is_empty() {
-                    break;
-                }
-                increment_parent_count(&mut stack);
-                state = ST_AFTER_VALUE;
-            } else if b == b'"' {
-                let sp = scan_string(input, pos)?;
-                let _ = push_node(
-                    &mut nodes,
-                    TapeNode::new(TAG_KEY, sp.flags, 0, sp.inner_start, sp.inner_end, 0),
-                    len,
-                    limits.max_nodes,
-                    pos,
-                )?;
-                pos = sp.next;
-                state = ST_OBJ_COLON;
-            } else {
-                return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
-            }
-        } else if state == ST_OBJ_COLON {
-            if b != b':' {
-                return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
-            }
-            pos += 1;
-            state = ST_VALUE;
-        } else {
-            // ST_AFTER_VALUE
-            if stack.is_empty() {
-                break;
-            }
-            let is_obj = stack[stack.len() - 1].is_object;
-            if is_obj {
-                if b == b',' {
-                    pos += 1;
-                    state = ST_OBJ_KEY;
-                } else if b == b'}' {
-                    let close_pos = pos;
-                    pos += 1;
-                    close_container(
-                        &mut nodes,
-                        &mut stack,
-                        true,
-                        close_pos,
-                        pos,
-                        len,
-                        limits.max_nodes,
-                    )?;
-                    if stack.is_empty() {
-                        break;
-                    }
-                    increment_parent_count(&mut stack);
-                    state = ST_AFTER_VALUE;
-                } else {
-                    return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
-                }
-            } else if b == b',' {
-                pos += 1;
-                state = ST_VALUE;
-            } else if b == b']' {
-                let close_pos = pos;
-                pos += 1;
-                close_container(
-                    &mut nodes,
-                    &mut stack,
-                    false,
-                    close_pos,
-                    pos,
-                    len,
-                    limits.max_nodes,
-                )?;
-                if stack.is_empty() {
-                    break;
-                }
-                increment_parent_count(&mut stack);
-                state = ST_AFTER_VALUE;
-            } else {
-                return Err(JsonError::new(ERR_UNEXPECTED_BYTE, pos));
-            }
+        let step = parse_step(input, limits, &mut nodes, &mut stack, pos, state, max_depth)?;
+        pos = step.pos;
+        state = step.state;
+        max_depth = step.max_depth;
+        if step.done {
+            break;
         }
     }
 

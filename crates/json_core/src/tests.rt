@@ -277,3 +277,62 @@ fn container_links_query_format_and_stats() {
 
     assert!(error_message(ERR_INVALID_UTF8).len() > 0);
 }
+
+fn assert_validate_parse_err_parity(input: &[u8], limits: ParseLimits, expected_code: u32, expected_offset: usize) {
+    let ve = match validate_with_limits(input, limits) {
+        Ok(()) => panic!(),
+        Err(e) => e,
+    };
+    let pe = match parse_with_limits(input, limits) {
+        Ok(_) => panic!(),
+        Err(e) => e,
+    };
+    assert!(ve.code == expected_code);
+    assert!(ve.offset == expected_offset);
+    assert!(pe.code == ve.code);
+    assert!(pe.offset == ve.offset);
+}
+
+#[test]
+fn validate_parse_check_order_parity_at_max_nodes() {
+    // max_nodes == 0: scalar values must scan BEFORE hitting ERR_NODE_LIMIT.
+    let zero_nodes = ParseLimits {
+        max_depth: 10,
+        max_nodes: 0,
+    };
+    // Valid scalars hit ERR_NODE_LIMIT at token start offset (after leading whitespace).
+    assert_validate_parse_err_parity(b"  123", zero_nodes, ERR_NODE_LIMIT, 2);
+    assert_validate_parse_err_parity(b"  \"ok\"", zero_nodes, ERR_NODE_LIMIT, 2);
+    assert_validate_parse_err_parity(b"  true", zero_nodes, ERR_NODE_LIMIT, 2);
+    // Malformed scalars must return the scan error BEFORE ERR_NODE_LIMIT.
+    assert_validate_parse_err_parity(b"  01", zero_nodes, ERR_INVALID_NUMBER, 3);
+    assert_validate_parse_err_parity(b"  trux", zero_nodes, ERR_INVALID_LITERAL, 2);
+    assert_validate_parse_err_parity(b"  \"\\x\"", zero_nodes, ERR_INVALID_ESCAPE, 3);
+    assert_validate_parse_err_parity(b"  @", zero_nodes, ERR_UNEXPECTED_BYTE, 2);
+
+    // max_nodes == 1: '{' uses node 0, then object key must scan BEFORE hitting ERR_NODE_LIMIT.
+    let one_node = ParseLimits {
+        max_depth: 10,
+        max_nodes: 1,
+    };
+    // Valid key hits ERR_NODE_LIMIT at key start offset.
+    assert_validate_parse_err_parity(b"{ \"k\": 1 }", one_node, ERR_NODE_LIMIT, 2);
+    // Malformed key hits string scan error BEFORE ERR_NODE_LIMIT.
+    assert_validate_parse_err_parity(b"{ \"\\x\": 1 }", one_node, ERR_INVALID_ESCAPE, 3);
+    assert_validate_parse_err_parity(b"{ \"a\nb\": 1 }", one_node, ERR_CONTROL_CHAR, 4);
+    assert_validate_parse_err_parity(b"{ \"\xC0\xAF\": 1 }", one_node, ERR_INVALID_UTF8, 3);
+    // Empty object close '}' hits ERR_NODE_LIMIT at '}' offset.
+    assert_validate_parse_err_parity(b"{ }", one_node, ERR_NODE_LIMIT, 2);
+    // Empty array close ']' hits ERR_NODE_LIMIT at ']' offset.
+    assert_validate_parse_err_parity(b"[ ]", one_node, ERR_NODE_LIMIT, 2);
+    // Unexpected non-key token inside object hits ERR_UNEXPECTED_BYTE BEFORE ERR_NODE_LIMIT.
+    assert_validate_parse_err_parity(b"{ 1: 2 }", one_node, ERR_UNEXPECTED_BYTE, 2);
+
+    // max_nodes == 2: '[' + scalar uses 2 nodes, closing ']' hits ERR_NODE_LIMIT at ']'.
+    let two_nodes = ParseLimits {
+        max_depth: 10,
+        max_nodes: 2,
+    };
+    assert_validate_parse_err_parity(b"[1]", two_nodes, ERR_NODE_LIMIT, 2);
+    assert_validate_parse_err_parity(b"[1, 01]", two_nodes, ERR_INVALID_NUMBER, 5);
+}

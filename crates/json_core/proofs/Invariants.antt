@@ -2,13 +2,18 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.json_core.specs use valid_nodes
+from Rattle.json_core.specs.Swar use all_satisfy, is_plain_str_byte, is_plain_unesc_byte, is_ws_byte
+from Rattle.json_core.specs.Utf8 use valid_utf8
+from Rattle.json_core.specs.Parser use
+    is_digit_byte, map_bool, pat_false, pat_null, pat_true, spec_eval, spec_match_lit_loop,
+    spec_run, spec_scan_string, spec_scan_string_from
 from Rattle.json_core.crate.given use
     parser-match_false-given,
     parser-match_null-given,
     parser-match_true-given,
     parser-parse_with_limits-given,
-    parser-scan_number-given,
     parser-scan_string-given,
+    parser-skip_digits-given,
     parser-validate_with_limits-given,
     query-eq_bytes-given,
     query-parse_array_index-given,
@@ -32,77 +37,98 @@ from RattleGenerated.Prelude use
 
 abbrev pub swar-skip_ws {𝓁} : swar-skip_ws-given {𝓁, _}
 swar-skip_ws = record {
-  loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_ws_byte now.args.input.now now.args.pos now.pos;
   loop-len-measure = λ now. now.len - now.pos;
-  loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_ws_byte now.args.input.now now.args.pos now.pos;
   loop-pos-measure = λ now. now.len - now.pos;
 }
 
 abbrev pub swar-skip_plain_string {𝓁} : swar-skip_plain_string-given {𝓁, _}
 swar-skip_plain_string = record {
-  loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_plain_str_byte now.args.input.now now.args.pos now.pos;
   loop-len-measure = λ now. now.len - now.pos;
-  loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_plain_str_byte now.args.input.now now.args.pos now.pos;
   loop-pos-measure = λ now. now.len - now.pos;
 }
 
 abbrev pub swar-skip_plain_unescape {𝓁} : swar-skip_plain_unescape-given {𝓁, _}
 swar-skip_plain_unescape = record {
-  loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-len = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_plain_unesc_byte now.args.input.now now.args.pos now.pos;
   loop-len-measure = λ now. now.len - now.pos;
-  loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len);
+  loop-pos = λ now. (now.args.pos ≤ now.pos) × (now.pos ≤ now.len) × all_satisfy is_plain_unesc_byte now.args.input.now now.args.pos now.pos;
   loop-pos-measure = λ now. now.len - now.pos;
 }
 
 abbrev pub utf8-unescape_string {𝓁} : utf8-unescape_string-given {𝓁, _}
 utf8-unescape_string = record {
-  loop-pos = λ now. now.pos ≤ now.len;
+  loop-pos = λ now. (now.pos ≤ now.len) × valid_utf8 now.out;
   loop-pos-measure = λ now. now.len - now.pos;
 }
 
 abbrev pub parser-match_true {𝓁} : parser-match_true-given {𝓁, _}
 parser-match_true = record {
-  loop-i = λ now. now.i ≤ now.rem;
+  loop-i = λ now.
+    (now.i ≤ now.rem)
+    × (spec_match_lit_loop now.args.input.now pat_true now.args.pos now.rem now.i (now.rem - now.i)
+       ≡ spec_match_lit_loop now.args.input.now pat_true now.args.pos now.rem 0 now.rem);
   loop-i-measure = λ now. now.rem - now.i;
 }
 
 abbrev pub parser-match_false {𝓁} : parser-match_false-given {𝓁, _}
 parser-match_false = record {
-  loop-i = λ now. now.i ≤ now.rem;
+  loop-i = λ now.
+    (now.i ≤ now.rem)
+    × (spec_match_lit_loop now.args.input.now pat_false now.args.pos now.rem now.i (now.rem - now.i)
+       ≡ spec_match_lit_loop now.args.input.now pat_false now.args.pos now.rem 0 now.rem);
   loop-i-measure = λ now. now.rem - now.i;
 }
 
 abbrev pub parser-match_null {𝓁} : parser-match_null-given {𝓁, _}
 parser-match_null = record {
-  loop-i = λ now. now.i ≤ now.rem;
+  loop-i = λ now.
+    (now.i ≤ now.rem)
+    × (spec_match_lit_loop now.args.input.now pat_null now.args.pos now.rem now.i (now.rem - now.i)
+       ≡ spec_match_lit_loop now.args.input.now pat_null now.args.pos now.rem 0 now.rem);
   loop-i-measure = λ now. now.rem - now.i;
 }
 
 abbrev pub parser-scan_string {𝓁} : parser-scan_string-given {𝓁, _}
 parser-scan_string = record {
-  loop-cur = λ now. (now.inner_start ≤ now.cur) × (now.cur ≤ now.len);
+  loop-cur = λ now.
+    (now.inner_start ≤ now.cur)
+    × (now.cur ≤ now.len)
+    × (spec_scan_string_from now.args.input.now now.args.pos now.cur
+       ≡ spec_scan_string now.args.input.now now.args.pos);
   loop-cur-measure = λ now. now.len - now.cur;
 }
 
-abbrev pub parser-scan_number {𝓁} : parser-scan_number-given {𝓁, _}
-parser-scan_number = record {
-  loop-cur = λ now. (now.pos < now.cur) × (now.cur ≤ now.len);
+abbrev pub parser-skip_digits {𝓁} : parser-skip_digits-given {𝓁, _}
+parser-skip_digits = record {
+  loop-cur = λ now.
+    (now.args.cur ≤ now.cur)
+    × (now.cur ≤ now.len)
+    × all_satisfy is_digit_byte now.args.input.now now.args.cur now.cur;
   loop-cur-measure = λ now. now.len - now.cur;
-  loop-cur-then-input-eq46 = λ now. (now.pos < now.cur) × (now.cur ≤ now.len);
-  loop-cur-then-input-eq46-measure = λ now. now.len - now.cur;
-  loop-cur-then-input-eq69 = λ now. (now.pos < now.cur) × (now.cur ≤ now.len);
-  loop-cur-then-input-eq69-measure = λ now. now.len - now.cur;
 }
 
 abbrev pub parser-validate_with_limits {𝓁} : parser-validate_with_limits-given {𝓁, _}
 parser-validate_with_limits = record {
-  loop-pos = λ now. now.pos ≤ now.len;
+  loop-pos = λ now.
+    (now.pos ≤ now.len)
+    × (spec_run now.args.input.now now.args.limits.max_depth now.args.limits.max_nodes
+        now.pos now.state now.stack now.node_count
+       ≡ spec_eval now.args.input.now now.args.limits);
   loop-pos-measure = λ now. now.len - now.pos;
 }
 
 abbrev pub parser-parse_with_limits {𝓁} : parser-parse_with_limits-given {𝓁, _}
 parser-parse_with_limits = record {
-  loop-pos = λ now. (now.pos ≤ now.len) × valid_nodes now.len now.nodes;
+  loop-pos = λ now.
+    (now.pos ≤ now.len)
+    × valid_nodes now.len now.nodes
+    × (spec_run now.args.input.now now.args.limits.max_depth now.args.limits.max_nodes
+        now.pos now.state (map_bool (λ f. f.is_object) now.stack) (length now.nodes)
+       ≡ spec_eval now.args.input.now now.args.limits);
   loop-pos-measure = λ now. now.len - now.pos;
 }
 

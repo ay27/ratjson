@@ -15,13 +15,21 @@ use crate::types::{
     ERR_UNEXPECTED_EOF, JsonError,
 };
 
+ghost { use Rattle.json_core.specs.Utf8 as utf8_spec };
+ghost { use Rattle.json_core.specs.Parser as parser_spec };
+
 #[total]
-fn is_cont(b: u8) -> bool {
+fn is_cont(b: u8) -> bool
+    ensures spec { result ≡ utf8_spec.is_utf8_cont_b b }
+{
     b >= 0x80 && b <= 0xBF
 }
 
 #[total]
-fn hex_digit(b: u8) -> Option<u32> {
+fn hex_digit(b: u8) -> Option<u32>
+    ensures bounded { (v : _) → result ≡ Some v → v < 16 }
+    ensures spec_eq { result ≡ parser_spec.spec_hex_digit b }
+{
     if b >= b'0' && b <= b'9' {
         Some((b - b'0') as u32)
     } else if b >= b'a' && b <= b'f' {
@@ -36,6 +44,8 @@ fn hex_digit(b: u8) -> Option<u32> {
 #[total]
 fn parse_hex4(input: &[u8], pos: usize) -> Result<u32, JsonError>
     requires pos_le { pos ≤ length input.now }
+    ensures bounded { (v : _) → result ≡ Ok v → v ≤ 0xFFFF }
+    ensures spec_eq { result ≡ parser_spec.spec_parse_hex4 input.now pos }
 {
     let len = input.len();
     if len - pos < 4 {
@@ -66,6 +76,10 @@ fn parse_hex4(input: &[u8], pos: usize) -> Result<u32, JsonError>
 pub(crate) fn validate_utf8_multibyte(input: &[u8], pos: usize) -> Result<usize, JsonError>
     requires in_bounds { pos < length input.now }
     ensures advances { (next : _) → result ≡ Ok next → (pos < next) × (next ≤ length input.now) }
+    ensures valid_slice {
+        (next : _) → result ≡ Ok next → utf8_spec.valid_utf8 (drop pos (take next input.now))
+    }
+    ensures spec_eq { result ≡ parser_spec.spec_validate_utf8_multibyte input.now pos }
 {
     let len = input.len();
     let rem = len - pos;
@@ -140,6 +154,10 @@ pub(crate) struct EscapeOut {
 pub(crate) fn parse_escape(input: &[u8], pos: usize) -> Result<EscapeOut, JsonError>
     requires in_bounds { pos < length input.now }
     ensures advances { (out : _) → result ≡ Ok out → (pos < out.next) × (out.next ≤ length input.now) }
+    ensures scalar { (out : _) → result ≡ Ok out → utf8_spec.valid_scalar out.cp }
+    ensures spec_eq {
+        parser_spec.map_ok (λ o. (o.next, o.cp)) result ≡ parser_spec.spec_parse_escape input.now pos
+    }
 {
     let len = input.len();
     if len - pos < 2 {
@@ -198,13 +216,18 @@ pub(crate) fn parse_escape(input: &[u8], pos: usize) -> Result<EscapeOut, JsonEr
 pub(crate) fn validate_escape(input: &[u8], pos: usize) -> Result<usize, JsonError>
     requires in_bounds { pos < length input.now }
     ensures advances { (next : _) → result ≡ Ok next → (pos < next) × (next ≤ length input.now) }
+    ensures spec_eq { result ≡ parser_spec.spec_validate_escape input.now pos }
 {
     let out = parse_escape(input, pos)?;
     Ok(out.next)
 }
 
 #[total]
-fn push_utf8_scalar(out: &mut Vec<u8>, cp: u32) {
+fn push_utf8_scalar(out: &mut Vec<u8>, cp: u32)
+    ensures preserves_utf8 {
+        utf8_spec.valid_utf8 out.old → utf8_spec.valid_scalar cp → utf8_spec.valid_utf8 out.new
+    }
+{
     if cp <= 0x7F {
         out.push(cp as u8);
     } else if cp <= 0x7FF {
@@ -225,7 +248,9 @@ fn push_utf8_scalar(out: &mut Vec<u8>, cp: u32) {
 /// Unescapes the inner slice of a JSON string (excluding surrounding double quotes) into
 /// strict UTF-8 bytes.
 #[total]
-pub fn unescape_string(raw: &[u8]) -> Result<Vec<u8>, JsonError> {
+pub fn unescape_string(raw: &[u8]) -> Result<Vec<u8>, JsonError>
+    ensures valid_out { (out : _) → result ≡ Ok out → utf8_spec.valid_utf8 out }
+{
     let len = raw.len();
     let mut out: Vec<u8> = Vec::with_capacity(len);
     let mut pos: usize = 0;

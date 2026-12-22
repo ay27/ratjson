@@ -79,7 +79,13 @@ pub struct TapeStats {
 
 impl JsonError {
     #[total]
-    pub fn new(code: u32, offset: usize) -> JsonError {
+    pub fn new(code: u32, offset: usize) -> JsonError
+        ensures fields {
+            (result.code ≡ code)
+            × (result.pad ≡ 0)
+            × (result.offset ≡ offset)
+        }
+    {
         JsonError {
             code,
             pad: 0,

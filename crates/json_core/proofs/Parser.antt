@@ -1,0 +1,1036 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Parser ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.json_core.crate.needs use
+    parser-increment_parent_count-returns-clause-kinds_same-goal,
+    parser-match_false-loop-i-preserved-goal,
+    parser-match_false-returns-clause-spec_eq-goal,
+    parser-match_false-returns-then-input-pat-clause-spec_eq-goal,
+    parser-match_null-loop-i-preserved-goal,
+    parser-match_null-returns-clause-spec_eq-goal,
+    parser-match_null-returns-then-input-pat-clause-spec_eq-goal,
+    parser-match_true-loop-i-preserved-goal,
+    parser-match_true-returns-clause-spec_eq-goal,
+    parser-match_true-returns-then-input-pat-clause-spec_eq-goal,
+    parser-parse_with_limits-loop-pos-preserved-goal,
+    parser-parse_with_limits-returns-clause-refines_spec-goal,
+    parser-parse_with_limits-returns-in_err-step-clause-refines_spec-goal,
+    parser-parse_with_limits-returns-then-pos-len-clause-refines_spec-goal,
+    parser-scan_number-returns-clause-spec_eq-goal,
+    parser-scan_number-returns-then-not-is_digit-2-clause-spec_eq-goal,
+    parser-scan_string-loop-cur-preserved-goal,
+    parser-scan_string-returns-clause-spec_eq-goal,
+    parser-scan_string-returns-in_err-cur-2-clause-spec_eq-goal,
+    parser-scan_string-returns-in_err-cur-clause-spec_eq-goal,
+    parser-scan_string-returns-then-b-eq34-clause-spec_eq-goal,
+    parser-scan_string-returns-then-b-lt32-clause-spec_eq-goal,
+    parser-scan_string-returns-then-cur-len-clause-spec_eq-goal,
+    parser-skip_digits-returns-clause-scalar_eq-goal,
+    parser-skip_digits-returns-clause-twin-goal,
+    parser-validate_with_limits-loop-pos-preserved-goal,
+    parser-validate_with_limits-returns-clause-refines_spec-goal,
+    parser-validate_with_limits-returns-in_err-step-clause-refines_spec-goal,
+    parser-validate_with_limits-returns-then-pos-len-clause-refines_spec-goal
+from Rattle.json_core.crate.proofs.Swar use scan_twin_eq_scalar, scan_while_spec
+from Rattle.json_core.specs use valid_tape
+from Rattle.json_core.specs.Parser use
+    StepOut, erase_ok, is_digit_byte, map_bool, map_ok, mk_err, pat_false, pat_null, pat_true,
+    spec_bump, spec_close_container, spec_eval, spec_finish_ws, spec_match_false,
+    spec_match_lit_loop, spec_match_null, spec_match_true, spec_parse_escape, spec_parse_hex4,
+    spec_run, spec_run_fuel, spec_scan_number, spec_scan_number_exp, spec_scan_number_frac,
+    spec_scan_scalar, spec_scan_string, spec_scan_string_from, spec_scan_string_fuel, spec_step,
+    spec_step_scalar, spec_validate_escape, spec_validate_utf8_multibyte
+from Rattle.json_core.specs.Swar use is_plain_str_byte, is_ws_byte, scan_while
+from Rattle.json_core.types use types-JsonError, types-ParseLimits, types-Tape
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, inl, inr, leb, length,
+    ltb, not, refl, take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, map-take, set
+from std.List use map
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- List `map_bool` algebraic helpers (for `ParseFrame.is_object` projection)
+
+pub length-map_bool : {A : Type 0} (f : A → Bool) (xs : List A) → length (map_bool f xs) ≡ length xs
+length-map_bool f [] = refl
+length-map_bool f (x ∷ xs) = ap suc (length-map_bool f xs)
+
+pub map_bool-append :
+  {A : Type 0} (f : A → Bool) (xs ys : List A) →
+  map_bool f (xs ++ ys) ≡ map_bool f xs ++ map_bool f ys
+map_bool-append f [] ys = refl
+map_bool-append f (x ∷ xs) ys = ap (λ r. f x ∷ r) (map_bool-append f xs ys)
+
+pub map_bool-take :
+  {A : Type 0} (f : A → Bool) (n : ℕ) (xs : List A) →
+  map_bool f (take n xs) ≡ take n (map_bool f xs)
+map_bool-take f n xs = map-take f n xs
+
+pub get_elem?-map_bool-some :
+  {A : Type 0} (f : A → Bool) (xs : List A) (i : ℕ) (x : A) →
+  get_elem? xs i ≡ Some x →
+  get_elem? (map_bool f xs) i ≡ Some (f x)
+get_elem?-map_bool-some f [] i x h = absurd (grind h)
+get_elem?-map_bool-some f (y ∷ ys) zero x h = grind h
+get_elem?-map_bool-some f (y ∷ ys) (suc i) x h = get_elem?-map_bool-some f ys i x h
+
+pub get_elem?-map_bool-none :
+  {A : Type 0} (f : A → Bool) (xs : List A) (i : ℕ) →
+  get_elem? xs i ≡ None →
+  get_elem? (map_bool f xs) i ≡ None
+get_elem?-map_bool-none f [] i _ = refl
+get_elem?-map_bool-none f (y ∷ ys) zero h = absurd (grind h)
+get_elem?-map_bool-none f (y ∷ ys) (suc i) h = get_elem?-map_bool-none f ys i h
+
+pub get_or-map_bool :
+  {A : Type 0} (f : A → Bool) (xs : List A) (i : ℕ) (x : A) →
+  get_elem? xs i ≡ Some x →
+  get_or (map_bool f xs) i false ≡ f x
+get_or-map_bool f xs i x h =
+  let hm : get_elem? (map_bool f xs) i ≡ Some (f x) = get_elem?-map_bool-some f xs i x h in
+  let hlt : i < length (map_bool f xs) =
+    let c : (i < length (map_bool f xs)) ⊎ (length (map_bool f xs) ≤ i) = omega in
+    elim c [
+      | inl lt ↦ lt
+      | inr ge ↦ absurd (grind (hm, get_elem?-eq-none (map_bool f xs) ge))
+    ] in
+  grind (hm, get_elem?-eq-get_or (map_bool f xs) false hlt)
+
+pub map_bool-set-same :
+  {A : Type 0} (f : A → Bool) (xs : List A) (i : ℕ) (x y : A) →
+  get_elem? xs i ≡ Some x →
+  f y ≡ f x →
+  map_bool f (set xs i y) ≡ map_bool f xs
+map_bool-set-same f [] i x y h _ = absurd (grind h)
+map_bool-set-same f (z ∷ zs) zero x y h hfy =
+  let hz : z ≡ x = grind h in
+  ap (λ b. b ∷ map_bool f zs) (hfy ∙ ap f (sym hz))
+map_bool-set-same f (z ∷ zs) (suc i) x y h hfy =
+  ap (λ r. f z ∷ r) (map_bool-set-same f zs i x y h hfy)
+
+-- ---- Advance properties of pure functional specs
+
+spec_validate_escape_advances :
+  (input : List ℕ) (p next : ℕ) →
+  p < length input →
+  spec_validate_escape input p ≡ Ok next →
+  (p < next) × (next ≤ length input)
+spec_validate_escape_advances input p next hlt h =
+  elim (spec_parse_escape input p) as (λ r. map_ok (λ q. q.0) r ≡ Ok next → r ≡ spec_parse_escape input p → (p < next) × (next ≤ length input)) [
+    | Err _ ↦ λ he _. absurd (grind he)
+    | Ok pair ↦ λ he hpe.
+      let h1 : pair.0 ≡ next = grind he in
+      let h2 : (p < pair.0) × (pair.0 ≤ length input) =
+        elim (spec_parse_hex4 input (p + 2)) as (λ r1. spec_parse_hex4 input (p + 2) ≡ r1 → (p < pair.0) × (pair.0 ≤ length input)) [
+          | Err _ ↦ λ hr1. grind (hpe, hr1, hlt)
+          | Ok cu ↦ λ hr1.
+            elim (spec_parse_hex4 input (p + 8)) as (λ r2. spec_parse_hex4 input (p + 8) ≡ r2 → (p < pair.0) × (pair.0 ≤ length input)) [
+              | Err _ ↦ λ hr2. grind (hpe, hr1, hr2, hlt)
+              | Ok lo ↦ λ hr2. grind (hpe, hr1, hr2, hlt)
+            ] refl
+        ] refl in
+      omega (h1, h2)
+  ] h refl
+
+spec_validate_utf8_multibyte_advances :
+  (input : List ℕ) (p next : ℕ) →
+  p < length input →
+  spec_validate_utf8_multibyte input p ≡ Ok next →
+  (p < next) × (next ≤ length input)
+spec_validate_utf8_multibyte_advances input p next hlt h = grind (hlt, h)
+
+spec_scan_string_fuel_advances :
+  (input : List ℕ) (start fuel cur next : ℕ) →
+  start < cur →
+  spec_scan_string_fuel input start cur fuel ≡ Ok next →
+  (start < next) × (next ≤ length input)
+unfolding spec_scan_string_fuel
+spec_scan_string_fuel_advances input start zero cur next hsc h = absurd (grind h)
+spec_scan_string_fuel_advances input start (suc fuel) cur next hsc h =
+  let len = length input in
+  let c_cur : (len ≤ cur) ⊎ (cur < len) = omega in
+  elim c_cur [
+    | inl hge ↦ absurd (grind (hge, h))
+    | inr hcl ↦
+      let p = scan_while is_plain_str_byte input cur in
+      let hps = scan_while_spec is_plain_str_byte input cur omega in
+      let c_p : (len ≤ p) ⊎ (p < len) = omega in
+      elim c_p [
+        | inl hpge ↦ absurd (grind (hcl, hpge, h))
+        | inr hpl ↦
+          let b = get_or input p 0 in
+          let c34 : (b ≡ 34) ⊎ (b ≢ 34) = grind in
+          elim c34 [
+            | inl h34 ↦ grind (hcl, hpl, h34, h, hsc, hps.0)
+            | inr hn34 ↦
+              let c92 : (b ≡ 92) ⊎ (b ≢ 92) = grind in
+              elim c92 [
+                | inl h92 ↦
+                  elim (spec_validate_escape input p) as (λ r. spec_validate_escape input p ≡ r → (start < next) × (next ≤ len)) [
+                    | Err _ ↦ λ hr. absurd (grind (hcl, hpl, hn34, h92, hr, h))
+                    | Ok n' ↦ λ hr.
+                      let ha = spec_validate_escape_advances input p n' hpl hr in
+                      let hrec : spec_scan_string_fuel input start n' fuel ≡ Ok next =
+                        grind (hcl, hpl, hn34, h92, hr, h) in
+                      spec_scan_string_fuel_advances input start fuel n' next (omega (hsc, hps.0, ha.0)) hrec
+                  ] refl
+                | inr hn92 ↦
+                  let c32 : (b < 32) ⊎ (32 ≤ b) = omega in
+                  elim c32 [
+                    | inl h32 ↦ absurd (grind (hcl, hpl, hn34, hn92, h32, h))
+                    | inr hge32 ↦
+                      elim (spec_validate_utf8_multibyte input p) as (λ r. spec_validate_utf8_multibyte input p ≡ r → (start < next) × (next ≤ len)) [
+                        | Err _ ↦ λ hr. absurd (grind (hcl, hpl, hn34, hn92, hge32, hr, h))
+                        | Ok n' ↦ λ hr.
+                          let ha = spec_validate_utf8_multibyte_advances input p n' hpl hr in
+                          let hrec : spec_scan_string_fuel input start n' fuel ≡ Ok next =
+                            grind (hcl, hpl, hn34, hn92, hge32, hr, h) in
+                          spec_scan_string_fuel_advances input start fuel n' next (omega (hsc, hps.0, ha.0)) hrec
+                      ] refl
+                  ]
+              ]
+          ]
+      ]
+  ]
+
+spec_scan_string_fuel_irrel :
+  (input : List ℕ) (start f1 f2 cur : ℕ) →
+  length input - cur ≤ f1 →
+  length input - cur ≤ f2 →
+  spec_scan_string_fuel input start cur f1 ≡ spec_scan_string_fuel input start cur f2
+unfolding spec_scan_string_fuel
+spec_scan_string_fuel_irrel input start zero f2 cur hf1 hf2 =
+  let hge : length input ≤ cur = omega in
+  elim f2 as (λ k. length input - cur ≤ k → Err (mk_err 1 start) ≡ spec_scan_string_fuel input start cur k) [
+    | zero ↦ λ _. refl
+    | suc k' ↦ λ _. grind hge
+  ] hf2
+spec_scan_string_fuel_irrel input start (suc f1) zero cur hf1 hf2 =
+  let hge : length input ≤ cur = omega in
+  grind hge
+spec_scan_string_fuel_irrel input start (suc f1) (suc f2) cur hf1 hf2 =
+  let len = length input in
+  let c_cur : (len ≤ cur) ⊎ (cur < len) = omega in
+  elim c_cur [
+    | inl hge ↦ grind hge
+    | inr hcl ↦
+      let p = scan_while is_plain_str_byte input cur in
+      let hps = scan_while_spec is_plain_str_byte input cur omega in
+      let c_p : (len ≤ p) ⊎ (p < len) = omega in
+      elim c_p [
+        | inl hpge ↦ grind (hcl, hpge)
+        | inr hpl ↦
+          let b = get_or input p 0 in
+          let c34 : (b ≡ 34) ⊎ (b ≢ 34) = grind in
+          elim c34 [
+            | inl h34 ↦ grind (hcl, hpl, h34)
+            | inr hn34 ↦
+              let c92 : (b ≡ 92) ⊎ (b ≢ 92) = grind in
+              elim c92 [
+                | inl h92 ↦
+                  elim (spec_validate_escape input p) as (λ r. spec_validate_escape input p ≡ r → spec_scan_string_fuel input start cur (suc f1) ≡ spec_scan_string_fuel input start cur (suc f2)) [
+                    | Err e ↦ λ hr. grind (hcl, hpl, hn34, h92, hr)
+                    | Ok n' ↦ λ hr.
+                      let ha = spec_validate_escape_advances input p n' hpl hr in
+                      let ih = spec_scan_string_fuel_irrel input start f1 f2 n' (omega (hf1, hps.0, ha.0, ha.1)) (omega (hf2, hps.0, ha.0, ha.1)) in
+                      grind (hcl, hpl, hn34, h92, hr, ih)
+                  ] refl
+                | inr hn92 ↦
+                  let c32 : (b < 32) ⊎ (32 ≤ b) = omega in
+                  elim c32 [
+                    | inl h32 ↦ grind (hcl, hpl, hn34, hn92, h32)
+                    | inr hge32 ↦
+                      elim (spec_validate_utf8_multibyte input p) as (λ r. spec_validate_utf8_multibyte input p ≡ r → spec_scan_string_fuel input start cur (suc f1) ≡ spec_scan_string_fuel input start cur (suc f2)) [
+                        | Err e ↦ λ hr. grind (hcl, hpl, hn34, hn92, hge32, hr)
+                        | Ok n' ↦ λ hr.
+                          let ha = spec_validate_utf8_multibyte_advances input p n' hpl hr in
+                          let ih = spec_scan_string_fuel_irrel input start f1 f2 n' (omega (hf1, hps.0, ha.0, ha.1)) (omega (hf2, hps.0, ha.0, ha.1)) in
+                          grind (hcl, hpl, hn34, hn92, hge32, hr, ih)
+                      ] refl
+                  ]
+              ]
+          ]
+      ]
+  ]
+
+spec_scan_number_exp_advances :
+  (input : List ℕ) (cur next : ℕ) →
+  cur ≤ length input →
+  spec_scan_number_exp input cur ≡ Ok next →
+  (cur ≤ next) × (next ≤ length input)
+spec_scan_number_exp_advances input cur next hle h =
+  let len = length input in
+  let c1 = cur + 1 in
+  let c2 = cond (ltb c1 len && (eqb (get_or input c1 0) 43 || eqb (get_or input c1 0) 45)) (c1 + 1) c1 in
+  let cc : (c2 ≤ len) ⊎ (len < c2) = omega in
+  elim cc [
+    | inl h2 ↦
+      let hs = scan_while_spec is_digit_byte input c2 h2 in
+      grind (hle, h, hs.0, hs.1)
+    | inr h2 ↦ grind (hle, h, h2)
+  ]
+
+spec_scan_number_frac_advances :
+  (input : List ℕ) (cur next : ℕ) →
+  cur ≤ length input →
+  spec_scan_number_frac input cur ≡ Ok next →
+  (cur ≤ next) × (next ≤ length input)
+spec_scan_number_frac_advances input cur next hle h =
+  let len = length input in
+  let c1 = cur + 1 in
+  let cc : (c1 ≤ len) ⊎ (len < c1) = omega in
+  elim cc [
+    | inl h1 ↦
+      let hs = scan_while_spec is_digit_byte input c1 h1 in
+      let hdot : (ltb cur len && eqb (get_or input cur 0) 46) ≡ true ⊎ (ltb cur len && eqb (get_or input cur 0) 46) ≡ false = grind in
+      elim hdot [
+        | inl hd ↦
+          let hdig : (leb len c1 || not (is_digit_byte (get_or input c1 0))) ≡ true ⊎ (leb len c1 || not (is_digit_byte (get_or input c1 0))) ≡ false = grind in
+          elim hdig [
+            | inl hbad ↦ absurd (grind (hd, hbad, h))
+            | inr hok ↦
+              let hexp : spec_scan_number_exp input (scan_while is_digit_byte input c1) ≡ Ok next = grind (hd, hok, h) in
+              let he = spec_scan_number_exp_advances input (scan_while is_digit_byte input c1) next hs.1 hexp in
+              omega (hs.0, he.0, he.1)
+          ]
+        | inr hnd ↦
+          let hexp : spec_scan_number_exp input cur ≡ Ok next = grind (hnd, h) in
+          spec_scan_number_exp_advances input cur next hle hexp
+      ]
+    | inr h1 ↦
+      let hexp : spec_scan_number_exp input cur ≡ Ok next = grind (h1, h) in
+      spec_scan_number_exp_advances input cur next hle hexp
+  ]
+
+spec_scan_number_advances :
+  (input : List ℕ) (p next : ℕ) →
+  p < length input →
+  spec_scan_number input p ≡ Ok next →
+  (p < next) × (next ≤ length input)
+spec_scan_number_advances input p next hlt h =
+  let len = length input in
+  let c0 = cond (eqb (get_or input p 0) 45) (p + 1) p in
+  let c_c0 : (len ≤ c0) ⊎ (c0 < len) = omega in
+  elim c_c0 [
+    | inl hge ↦ absurd (grind (hge, h))
+    | inr hcl ↦
+      let d = get_or input c0 0 in
+      let c0_eq : (d ≡ 48) ⊎ (d ≢ 48) = grind in
+      elim c0_eq [
+        | inl h48 ↦
+          let hlead : (ltb (c0 + 1) len && is_digit_byte (get_or input (c0 + 1) 0)) ≡ true ⊎ (ltb (c0 + 1) len && is_digit_byte (get_or input (c0 + 1) 0)) ≡ false = grind in
+          elim hlead [
+            | inl hbad ↦ absurd (grind (hcl, h48, hbad, h))
+            | inr hok ↦
+              let hf : spec_scan_number_frac input (c0 + 1) ≡ Ok next = grind (hcl, h48, hok, h) in
+              let ha = spec_scan_number_frac_advances input (c0 + 1) next omega hf in
+              grind (ha.0, ha.1)
+          ]
+        | inr hn48 ↦
+          let c19 : (leb 49 d && leb d 57) ≡ true ⊎ (leb 49 d && leb d 57) ≡ false = grind in
+          elim c19 [
+            | inl h19 ↦
+              let hs = scan_while_spec is_digit_byte input (c0 + 1) omega in
+              let hf : spec_scan_number_frac input (scan_while is_digit_byte input (c0 + 1)) ≡ Ok next = grind (hcl, hn48, h19, h) in
+              let ha = spec_scan_number_frac_advances input (scan_while is_digit_byte input (c0 + 1)) next hs.1 hf in
+              grind (hs.0, ha.0, ha.1)
+            | inr hn19 ↦ absurd (grind (hcl, hn48, hn19, h))
+          ]
+      ]
+  ]
+
+spec_scan_scalar_advances :
+  (input : List ℕ) (p b next : ℕ) →
+  p < length input →
+  spec_scan_scalar input p b ≡ Ok next →
+  (p < next) × (next ≤ length input)
+spec_scan_scalar_advances input p b next hlt h =
+  let c34 : (b ≡ 34) ⊎ (b ≢ 34) = grind in
+  elim c34 [
+    | inl h34 ↦ spec_scan_string_fuel_advances input p (length input - (p + 1)) (p + 1) next omega (grind (h34, h))
+    | inr hn34 ↦
+      let c116 : (b ≡ 116) ⊎ (b ≢ 116) = grind in
+      elim c116 [
+        | inl h116 ↦ grind (hlt, hn34, h116, h)
+        | inr hn116 ↦
+          let c102 : (b ≡ 102) ⊎ (b ≢ 102) = grind in
+          elim c102 [
+            | inl h102 ↦ grind (hlt, hn34, hn116, h102, h)
+            | inr hn102 ↦
+              let c110 : (b ≡ 110) ⊎ (b ≢ 110) = grind in
+              elim c110 [
+                | inl h110 ↦ grind (hlt, hn34, hn116, hn102, h110, h)
+                | inr hn110 ↦
+                  let cnum : (eqb b 45 || is_digit_byte b) ≡ true ⊎ (eqb b 45 || is_digit_byte b) ≡ false = grind in
+                  elim cnum [
+                    | inl hnum ↦ spec_scan_number_advances input p next hlt (grind (hn34, hn116, hn102, hn110, hnum, h))
+                    | inr hbad ↦ absurd (grind (hn34, hn116, hn102, hn110, hbad, h))
+                  ]
+              ]
+          ]
+      ]
+  ]
+
+spec_step_advances :
+  (input : List ℕ) (max_d max_n pos st : ℕ) (stk : List Bool) (nc p' st' nc' : ℕ) (stk' : List Bool) →
+  pos ≤ length input →
+  spec_step input max_d max_n pos st stk nc ≡ StepOut.cont p' st' stk' nc' →
+  (pos < p') × (p' ≤ length input)
+spec_step_advances input max_d max_n pos st stk nc p' st' nc' stk' hpos h =
+  let len = length input in
+  let p = scan_while is_ws_byte input pos in
+  let hws = scan_while_spec is_ws_byte input pos hpos in
+  let cp : (len ≤ p) ⊎ (p < len) = omega in
+  elim cp [
+    | inl hge ↦ absurd (grind (hge, h))
+    | inr hpl ↦
+      let b = get_or input p 0 in
+      elim (spec_scan_scalar input p b) as (λ rsc. spec_scan_scalar input p b ≡ rsc → (pos < p') × (p' ≤ len)) [
+        | Err _ ↦ λ hrsc.
+          elim (spec_scan_string input p) as (λ rst. spec_scan_string input p ≡ rst → (pos < p') × (p' ≤ len)) [
+            | Err _ ↦ λ hrst. grind (hpos, hpl, hws.0, hws.1, hrsc, hrst, h)
+            | Ok sn ↦ λ hrst.
+              let has = spec_scan_string_fuel_advances input p (len - (p + 1)) (p + 1) sn omega hrst in
+              grind (hpos, hpl, hws.0, hws.1, hrsc, hrst, has.0, has.1, h)
+          ] refl
+        | Ok vn ↦ λ hrsc.
+          let hav = spec_scan_scalar_advances input p b vn hpl hrsc in
+          elim (spec_scan_string input p) as (λ rst. spec_scan_string input p ≡ rst → (pos < p') × (p' ≤ len)) [
+            | Err _ ↦ λ hrst. grind (hpos, hpl, hws.0, hws.1, hrsc, hrst, hav.0, hav.1, h)
+            | Ok sn ↦ λ hrst.
+              let has = spec_scan_string_fuel_advances input p (len - (p + 1)) (p + 1) sn omega hrst in
+              grind (hpos, hpl, hws.0, hws.1, hrsc, hrst, hav.0, hav.1, has.0, has.1, h)
+          ] refl
+      ] refl
+  ]
+
+-- ---- Fuel irrelevance & stepping lemmas for `spec_run`
+
+pub spec_run_fuel_irrel :
+  (input : List ℕ) (max_d max_n f1 f2 pos st : ℕ) (stk : List Bool) (nc : ℕ) →
+  pos ≤ length input →
+  suc (length input - pos) ≤ f1 →
+  suc (length input - pos) ≤ f2 →
+  spec_run_fuel input max_d max_n pos st stk nc f1 ≡ spec_run_fuel input max_d max_n pos st stk nc f2
+unfolding spec_run_fuel
+spec_run_fuel_irrel input max_d max_n zero f2 pos st stk nc hpos hf1 hf2 = absurd omega
+spec_run_fuel_irrel input max_d max_n (suc f1) zero pos st stk nc hpos hf1 hf2 = absurd omega
+spec_run_fuel_irrel input max_d max_n (suc f1) (suc f2) pos st stk nc hpos hf1 hf2 =
+  elim (spec_step input max_d max_n pos st stk nc) as (λ so.
+    spec_step input max_d max_n pos st stk nc ≡ so →
+    elim so [
+      | StepOut.fail e ↦ Err e
+      | StepOut.done end_pos ↦ spec_finish_ws input end_pos
+      | StepOut.cont next_pos next_st next_stk next_nc ↦
+        spec_run_fuel input max_d max_n next_pos next_st next_stk next_nc f1
+    ] ≡ elim so [
+      | StepOut.fail e ↦ Err e
+      | StepOut.done end_pos ↦ spec_finish_ws input end_pos
+      | StepOut.cont next_pos next_st next_stk next_nc ↦
+        spec_run_fuel input max_d max_n next_pos next_st next_stk next_nc f2
+    ]) [
+    | StepOut.fail e ↦ λ _. refl
+    | StepOut.done end_pos ↦ λ _. refl
+    | StepOut.cont p' st' stk' nc' ↦ λ hso.
+      let ha = spec_step_advances input max_d max_n pos st stk nc p' st' nc' stk' hpos hso in
+      spec_run_fuel_irrel input max_d max_n f1 f2 p' st' stk' nc' ha.1 (omega (hf1, ha.0, ha.1)) (omega (hf2, ha.0, ha.1))
+  ] refl
+
+pub spec_run_fail :
+  (input : List ℕ) (max_d max_n pos st : ℕ) (stk : List Bool) (nc : ℕ) (e : types-JsonError) →
+  spec_step input max_d max_n pos st stk nc ≡ StepOut.fail e →
+  spec_run input max_d max_n pos st stk nc ≡ Err e
+unfolding spec_run_fuel
+spec_run_fail input max_d max_n pos st stk nc e h = rw h refl
+
+pub spec_run_done :
+  (input : List ℕ) (max_d max_n pos st : ℕ) (stk : List Bool) (nc end_pos : ℕ) →
+  spec_step input max_d max_n pos st stk nc ≡ StepOut.done end_pos →
+  spec_run input max_d max_n pos st stk nc ≡ spec_finish_ws input end_pos
+unfolding spec_run_fuel
+spec_run_done input max_d max_n pos st stk nc end_pos h = rw h refl
+
+pub spec_run_cont :
+  (input : List ℕ) (max_d max_n pos st : ℕ) (stk : List Bool) (nc p' st' nc' : ℕ) (stk' : List Bool) →
+  pos ≤ length input →
+  spec_step input max_d max_n pos st stk nc ≡ StepOut.cont p' st' stk' nc' →
+  spec_run input max_d max_n pos st stk nc ≡ spec_run input max_d max_n p' st' stk' nc'
+unfolding spec_run_fuel
+spec_run_cont input max_d max_n pos st stk nc p' st' nc' stk' hpos h =
+  let ha = spec_step_advances input max_d max_n pos st stk nc p' st' nc' stk' hpos h in
+  rw h (spec_run_fuel_irrel input max_d max_n (length input - pos) (suc (length input - p')) p' st' stk' nc' ha.1 (omega (ha.0, ha.1)) omega)
+
+-- ---- Explicit Theorem 3: `validate_with_limits` ↔ `parse_with_limits` Equivalence
+
+pub validate_parse_equiv :
+  (input : List ℕ) (limits : types-ParseLimits)
+  (v_res : Result ⊤ types-JsonError) (p_res : Result types-Tape types-JsonError) →
+  v_res ≡ spec_eval input limits →
+  erase_ok p_res ≡ spec_eval input limits →
+  ((t : types-Tape) → p_res ≡ Ok t → valid_tape (length input) t) →
+  (v_res ≡ erase_ok p_res)
+  × ((v_res ≡ Ok tt) ↔ ((t : types-Tape) × (p_res ≡ Ok t) × valid_tape (length input) t))
+  × ((e : types-JsonError) → (v_res ≡ Err e) ↔ (p_res ≡ Err e))
+validate_parse_equiv input limits v_res p_res hv hp hvt =
+  let heq : v_res ≡ erase_ok p_res = hv ∙ sym hp in
+  ( heq
+  , ( λ hvok.
+        elim p_res as (λ pr. v_res ≡ erase_ok pr → ((t : types-Tape) → pr ≡ Ok t → valid_tape (length input) t) → (t : types-Tape) × (pr ≡ Ok t) × valid_tape (length input) t) [
+          | Ok t ↦ λ _ hvt'. (t, refl, hvt' t refl)
+          | Err e ↦ λ he _. absurd (grind (hvok, he))
+        ] heq hvt
+    , λ w. heq ∙ ap erase_ok w.1
+    )
+  , λ e.
+      ( λ hve.
+          elim p_res as (λ pr. v_res ≡ erase_ok pr → pr ≡ Err e) [
+            | Ok t ↦ λ he. absurd (grind (hve, he))
+            | Err e' ↦ λ he. grind (hve, he)
+          ] heq
+      , λ hpe. heq ∙ ap erase_ok hpe
+      )
+  )
+
+-- ---- Goal proofs for `skip_digits` and `increment_parent_count`
+
+pub parser-skip_digits-returns-clause-twin {𝓁} : parser-skip_digits-returns-clause-twin-goal {𝓁}
+parser-skip_digits-returns-clause-twin known =
+  ( known.loop-cur.invariant.0
+  , omega (known.loop-cur.invariant.1, known.len-len.ensures.value)
+  , known.loop-cur.invariant.2
+  , elim known.not-then-cur-len.branch [
+      | inl way ↦ λ b hget. absurd (grind (way.if-cur-len.is, known.len-len.ensures.value, hget, get_elem?-eq-none))
+      | inr way ↦ λ b hget. grind (hget, way.element-input.is, way.is_digit.ensures.spec, way.if-is_digit.is)
+    ]
+  )
+
+pub parser-skip_digits-returns-clause-scalar_eq {𝓁} : parser-skip_digits-returns-clause-scalar_eq-goal {𝓁}
+parser-skip_digits-returns-clause-scalar_eq known =
+  scan_twin_eq_scalar is_digit_byte known.args.input.now known.args.cur _ (parser-skip_digits-returns-clause-twin known)
+
+pub parser-increment_parent_count-returns-clause-kinds_same {𝓁} :
+  parser-increment_parent_count-returns-clause-kinds_same-goal {𝓁}
+parser-increment_parent_count-returns-clause-kinds_same known =
+  elim known.if-slen-gt0.branch [
+    | inl way ↦
+      let hset = map_bool-set-same (λ f. f.is_object) way.deref_mut.result.old way.top_idx.result
+        way.element-value.value
+        (record { is_object = way.element-value.value.is_object; start_idx = way.element-value.value.start_idx; count = way.saturating_add-count.result })
+        (grind (way.deref-frame.ensures.value, way.deref_mut.ensures.before, way.element-value.is))
+        refl in
+      grind (way.deref_mut.ensures.before, way.deref_mut.ensures.after, way.end-value, hset)
+    | inr way ↦ ap (map_bool (λ f. f.is_object)) way.end-stack
+  ]
+
+-- ---- Goal proofs for `match_true`, `match_false`, `match_null`
+
+match_lit_step_neq :
+  (input pat : List ℕ) (pos rem i : ℕ) →
+  i < rem →
+  get_or input (pos + i) 0 ≢ get_or pat i 0 →
+  spec_match_lit_loop input pat pos rem i (rem - i) ≡ mk_err 9 pos
+unfolding spec_match_lit_loop
+match_lit_step_neq input pat pos rem i hlt hneq =
+  let hfuel : rem - i ≡ suc (rem - (i + 1)) = omega in
+  rw hfuel (grind (hlt, hneq))
+
+match_lit_step_eq :
+  (input pat : List ℕ) (pos rem i : ℕ) →
+  i < rem →
+  get_or input (pos + i) 0 ≡ get_or pat i 0 →
+  spec_match_lit_loop input pat pos rem i (rem - i)
+    ≡ spec_match_lit_loop input pat pos rem (i + 1) (rem - (i + 1))
+unfolding spec_match_lit_loop
+match_lit_step_eq input pat pos rem i hlt heq =
+  let hfuel : rem - i ≡ suc (rem - (i + 1)) = omega in
+  let hnext : suc i ≡ i + 1 = omega in
+  rw hfuel (grind (hlt, heq, hnext))
+
+match_lit_step_eof :
+  (input pat : List ℕ) (pos rem i : ℕ) →
+  rem ≤ i →
+  spec_match_lit_loop input pat pos rem i (rem - i) ≡ mk_err 1 (length input)
+unfolding spec_match_lit_loop
+match_lit_step_eof input pat pos rem i hge =
+  let hfuel : rem - i ≡ 0 = omega in
+  rw hfuel refl
+
+pub parser-match_true-returns-then-input-pat-clause-spec_eq {𝓁} :
+  parser-match_true-returns-then-input-pat-clause-spec_eq-goal {𝓁}
+parser-match_true-returns-then-input-pat-clause-spec_eq known =
+  let h1 = match_lit_step_neq known.args.input.now pat_true known.args.pos known.rem.result known.loop-i.i
+    known.loop-i-test.is
+    (grind (known.element-input.is, known.element-pat.is, known.if-input-pat.is, get_elem?-eq-get_or)) in
+  let hspec : spec_match_lit_loop known.args.input.now pat_true known.args.pos known.rem.result 0 known.rem.result ≡ mk_err 9 known.args.pos =
+    sym known.loop-i.invariant.1 ∙ h1 in
+  grind (known.len-len.ensures.value, known.rem.is, known.if-rem-lt4.is, known.new.ensures.fields, hspec)
+
+pub parser-match_true-loop-i-preserved {𝓁} : parser-match_true-loop-i-preserved-goal {𝓁}
+parser-match_true-loop-i-preserved known =
+  let h1 = match_lit_step_eq known.args.input.now pat_true known.args.pos known.rem.result known.loop-i.i
+    known.loop-i-test.is
+    (grind (known.element-input.is, known.element-pat.is, known.if-input-pat.is, get_elem?-eq-get_or)) in
+  (omega (known.i.is, known.loop-i-test.is), rw known.i.is (sym h1 ∙ known.loop-i.invariant.1))
+
+pub parser-match_true-returns-clause-spec_eq {𝓁} : parser-match_true-returns-clause-spec_eq-goal {𝓁}
+parser-match_true-returns-clause-spec_eq known =
+  elim known.after-if-rem-ge4.branch [
+    | inl w ↦ grind (w.value-is, known.len-len.ensures.value, known.rem.is, w.if-rem-ge4.is,
+        w.element-input.is, w.if-input-eq116.is, w.element-input-2.is, w.if-input-eq114.is,
+        w.element-input-3.is, w.if-input-eq117.is, w.element-input-4.is, w.if-input-eq101.is, get_elem?-eq-get_or)
+    | inr w ↦ elim w.if-rem-lt4.branch [
+        | inl wlt ↦
+          let heof = match_lit_step_eof known.args.input.now pat_true known.args.pos known.rem.result wlt.loop-i.i wlt.loop-i-test.is in
+          let hspec = sym wlt.loop-i.invariant.1 ∙ heof in
+          grind (w.value-is, wlt.value-is, known.len-len.ensures.value, known.rem.is, wlt.if-rem-lt4.is, wlt.new-then-rem-lt4.ensures.fields, hspec)
+        | inr wge ↦
+          elim w.not-then-rem-ge4.branch [
+            | inl w0 ↦ absurd (omega (w0.if-rem-ge4.is, wge.if-rem-lt4.is))
+            | inr r1 ↦ elim r1 [
+                | inl w1 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt4.is, w1.element-input.is, w1.if-input-eq116.is, wge.new-else-rem-lt4.ensures.fields, get_elem?-eq-get_or)
+                | inr r2 ↦ elim r2 [
+                    | inl w2 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt4.is, w2.element-input-2.is, w2.if-input-eq114.is, wge.new-else-rem-lt4.ensures.fields, get_elem?-eq-get_or)
+                    | inr r3 ↦ elim r3 [
+                        | inl w3 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt4.is, w3.element-input-3.is, w3.if-input-eq117.is, wge.new-else-rem-lt4.ensures.fields, get_elem?-eq-get_or)
+                        | inr w4 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt4.is, w4.element-input-4.is, w4.if-input-eq101.is, wge.new-else-rem-lt4.ensures.fields, get_elem?-eq-get_or)
+                      ]
+                  ]
+              ]
+          ]
+      ]
+  ]
+
+pub parser-match_false-returns-then-input-pat-clause-spec_eq {𝓁} :
+  parser-match_false-returns-then-input-pat-clause-spec_eq-goal {𝓁}
+parser-match_false-returns-then-input-pat-clause-spec_eq known =
+  let h1 = match_lit_step_neq known.args.input.now pat_false known.args.pos known.rem.result known.loop-i.i
+    known.loop-i-test.is
+    (grind (known.element-input.is, known.element-pat.is, known.if-input-pat.is, get_elem?-eq-get_or)) in
+  let hspec = sym known.loop-i.invariant.1 ∙ h1 in
+  grind (known.len-len.ensures.value, known.rem.is, known.if-rem-lt5.is, known.new.ensures.fields, hspec)
+
+pub parser-match_false-loop-i-preserved {𝓁} : parser-match_false-loop-i-preserved-goal {𝓁}
+parser-match_false-loop-i-preserved known =
+  let h1 = match_lit_step_eq known.args.input.now pat_false known.args.pos known.rem.result known.loop-i.i
+    known.loop-i-test.is
+    (grind (known.element-input.is, known.element-pat.is, known.if-input-pat.is, get_elem?-eq-get_or)) in
+  (omega (known.i.is, known.loop-i-test.is), rw known.i.is (sym h1 ∙ known.loop-i.invariant.1))
+
+pub parser-match_false-returns-clause-spec_eq {𝓁} : parser-match_false-returns-clause-spec_eq-goal {𝓁}
+parser-match_false-returns-clause-spec_eq known =
+  elim known.after-if-rem-ge5.branch [
+    | inl w ↦ grind (w.value-is, known.len-len.ensures.value, known.rem.is, w.if-rem-ge5.is,
+        w.element-input.is, w.if-input-eq102.is, w.element-input-2.is, w.if-input-eq97.is,
+        w.element-input-3.is, w.if-input-eq108.is, w.element-input-4.is, w.if-input-eq115.is,
+        w.element-input-5.is, w.if-input-eq101.is, get_elem?-eq-get_or)
+    | inr w ↦ elim w.if-rem-lt5.branch [
+        | inl wlt ↦
+          let heof = match_lit_step_eof known.args.input.now pat_false known.args.pos known.rem.result wlt.loop-i.i wlt.loop-i-test.is in
+          let hspec = sym wlt.loop-i.invariant.1 ∙ heof in
+          grind (w.value-is, wlt.value-is, known.len-len.ensures.value, known.rem.is, wlt.if-rem-lt5.is, wlt.new-then-rem-lt5.ensures.fields, hspec)
+        | inr wge ↦
+          elim w.not-then-rem-ge5.branch [
+            | inl w0 ↦ absurd (omega (w0.if-rem-ge5.is, wge.if-rem-lt5.is))
+            | inr r1 ↦ elim r1 [
+                | inl w1 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt5.is, w1.element-input.is, w1.if-input-eq102.is, wge.new-else-rem-lt5.ensures.fields, get_elem?-eq-get_or)
+                | inr r2 ↦ elim r2 [
+                    | inl w2 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt5.is, w2.element-input-2.is, w2.if-input-eq97.is, wge.new-else-rem-lt5.ensures.fields, get_elem?-eq-get_or)
+                    | inr r3 ↦ elim r3 [
+                        | inl w3 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt5.is, w3.element-input-3.is, w3.if-input-eq108.is, wge.new-else-rem-lt5.ensures.fields, get_elem?-eq-get_or)
+                        | inr r4 ↦ elim r4 [
+                            | inl w4 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt5.is, w4.element-input-4.is, w4.if-input-eq115.is, wge.new-else-rem-lt5.ensures.fields, get_elem?-eq-get_or)
+                            | inr w5 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt5.is, w5.element-input-5.is, w5.if-input-eq101.is, wge.new-else-rem-lt5.ensures.fields, get_elem?-eq-get_or)
+                          ]
+                      ]
+                  ]
+              ]
+          ]
+      ]
+  ]
+
+pub parser-match_null-returns-then-input-pat-clause-spec_eq {𝓁} :
+  parser-match_null-returns-then-input-pat-clause-spec_eq-goal {𝓁}
+parser-match_null-returns-then-input-pat-clause-spec_eq known =
+  let h1 = match_lit_step_neq known.args.input.now pat_null known.args.pos known.rem.result known.loop-i.i
+    known.loop-i-test.is
+    (grind (known.element-input.is, known.element-pat.is, known.if-input-pat.is, get_elem?-eq-get_or)) in
+  let hspec = sym known.loop-i.invariant.1 ∙ h1 in
+  grind (known.len-len.ensures.value, known.rem.is, known.if-rem-lt4.is, known.new.ensures.fields, hspec)
+
+pub parser-match_null-loop-i-preserved {𝓁} : parser-match_null-loop-i-preserved-goal {𝓁}
+parser-match_null-loop-i-preserved known =
+  let h1 = match_lit_step_eq known.args.input.now pat_null known.args.pos known.rem.result known.loop-i.i
+    known.loop-i-test.is
+    (grind (known.element-input.is, known.element-pat.is, known.if-input-pat.is, get_elem?-eq-get_or)) in
+  (omega (known.i.is, known.loop-i-test.is), rw known.i.is (sym h1 ∙ known.loop-i.invariant.1))
+
+pub parser-match_null-returns-clause-spec_eq {𝓁} : parser-match_null-returns-clause-spec_eq-goal {𝓁}
+parser-match_null-returns-clause-spec_eq known =
+  elim known.after-if-rem-ge4.branch [
+    | inl w ↦ grind (w.value-is, known.len-len.ensures.value, known.rem.is, w.if-rem-ge4.is,
+        w.element-input.is, w.if-input-eq110.is, w.element-input-2.is, w.if-input-eq117.is,
+        w.element-input-3.is, w.if-input-eq108.is, w.element-input-4.is, w.if-input-eq108-then-input-eq108.is, get_elem?-eq-get_or)
+    | inr w ↦ elim w.if-rem-lt4.branch [
+        | inl wlt ↦
+          let heof = match_lit_step_eof known.args.input.now pat_null known.args.pos known.rem.result wlt.loop-i.i wlt.loop-i-test.is in
+          let hspec = sym wlt.loop-i.invariant.1 ∙ heof in
+          grind (w.value-is, wlt.value-is, known.len-len.ensures.value, known.rem.is, wlt.if-rem-lt4.is, wlt.new-then-rem-lt4.ensures.fields, hspec)
+        | inr wge ↦
+          elim w.not-then-rem-ge4.branch [
+            | inl w0 ↦ absurd (omega (w0.if-rem-ge4.is, wge.if-rem-lt4.is))
+            | inr r1 ↦ elim r1 [
+                | inl w1 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt4.is, w1.element-input.is, w1.if-input-eq110.is, wge.new-else-rem-lt4.ensures.fields, get_elem?-eq-get_or)
+                | inr r2 ↦ elim r2 [
+                    | inl w2 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt4.is, w2.element-input-2.is, w2.if-input-eq117.is, wge.new-else-rem-lt4.ensures.fields, get_elem?-eq-get_or)
+                    | inr r3 ↦ elim r3 [
+                        | inl w3 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt4.is, w3.element-input-3.is, w3.if-input-eq108.is, wge.new-else-rem-lt4.ensures.fields, get_elem?-eq-get_or)
+                        | inr w4 ↦ grind (w.value-is, wge.value-is, known.len-len.ensures.value, known.rem.is, wge.if-rem-lt4.is, w4.element-input-4.is, w4.if-input-eq108-then-input-eq108.is, wge.new-else-rem-lt4.ensures.fields, get_elem?-eq-get_or)
+                      ]
+                  ]
+              ]
+          ]
+      ]
+  ]
+
+-- ---- Goal proofs for `scan_number`
+
+pub parser-scan_number-returns-then-not-is_digit-2-clause-spec_eq {𝓁} :
+  parser-scan_number-returns-then-not-is_digit-2-clause-spec_eq-goal {𝓁}
+parser-scan_number-returns-then-not-is_digit-2-clause-spec_eq known =
+  let input = known.args.input.now in
+  let h0 : cond (eqb (get_or input known.args.pos 0) 45) (known.args.pos + 1) known.args.pos ≡ known.if-input-eq45.cur =
+    elim known.if-input-eq45.branch [
+      | inl w ↦ grind (known.element-input.is, w.if-input-eq45.is, w.cur.is, w.cur-is, get_elem?-eq-get_or)
+      | inr w ↦ grind (known.element-input.is, w.if-input-eq45.is, w.cur-is, get_elem?-eq-get_or)
+    ] in
+  let hcl0 : known.if-input-eq45.cur < length input =
+    elim known.if-input-eq45.branch [
+      | inl w ↦ omega (w.cur-is, w.if-cur-len.is, known.len-len.ensures.value)
+      | inr w ↦ omega (w.cur-is, known.requires.in_bounds)
+    ] in
+  let h1 : spec_scan_number input known.args.pos ≡ spec_scan_number_frac input known.if-first_digit-eq48.cur =
+    elim known.if-first_digit-eq48.branch [
+      | inl w ↦
+        let hnotlead : (ltb (known.if-input-eq45.cur + 1) (length input) && is_digit_byte (get_or input (known.if-input-eq45.cur + 1) 0)) ≡ false =
+          elim w.not-then-cur-len.branch [
+            | inl wge ↦ grind (w.cur.is, wge.if-cur-len-then-first_digit-eq48.is, known.len-len.ensures.value)
+            | inr wnd ↦ grind (w.cur.is, wnd.if-cur-len-then-first_digit-eq48.is, wnd.element-input-3.is, wnd.is_digit.ensures.spec, wnd.if-is_digit.is, known.len-len.ensures.value, get_elem?-eq-get_or)
+          ] in
+        grind (h0, hcl0, known.element-input-2.is, w.if-first_digit-eq48.is, w.cur.is, w.cur-is, hnotlead, get_elem?-eq-get_or)
+      | inr w ↦
+        grind (h0, hcl0, known.element-input-2.is, w.if-first_digit-eq48.is, w.if-first_digit-ge49.is, w.if-first_digit-le57.is, w.skip_digits-cur.ensures.scalar_eq, w.cur-is, get_elem?-eq-get_or)
+    ] in
+  let h2 : spec_scan_number_frac input known.if-first_digit-eq48.cur ≡ spec_scan_number_exp input known.after-if-cur-len-2.cur =
+    elim known.after-if-cur-len-2.branch [
+      | inl w ↦ grind (w.if-cur-len-2.is, w.element-input-3.is, w.if-input-eq46.is, w.cur.is, w.if-cur-len-then-input-eq46.is, w.element-input-4.is, w.is_digit-else-cur-len.ensures.spec, w.if-not-is_digit.is, w.skip_digits-cur-then-input-eq46.ensures.scalar_eq, w.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+      | inr w ↦ elim w.not-then-cur-len-2.branch [
+          | inl wge ↦ grind (wge.if-cur-len-2.is, w.cur-is, known.len-len.ensures.value)
+          | inr wnd ↦ grind (wnd.if-cur-len-2.is, wnd.element-input-3.is, wnd.if-input-eq46.is, w.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+        ]
+    ] in
+  let hsign : cond (ltb (known.after-if-cur-len-2.cur + 1) (length input) && (eqb (get_or input (known.after-if-cur-len-2.cur + 1) 0) 43 || eqb (get_or input (known.after-if-cur-len-2.cur + 1) 0) 45)) (known.after-if-cur-len-2.cur + 1 + 1) (known.after-if-cur-len-2.cur + 1) ≡ known.after-if-cur-len-then-input-eq69.cur =
+    elim known.after-if-cur-len-then-input-eq69.branch [
+      | inl w ↦ elim w.after-if-input-eq43.branch [
+          | inl wp ↦ grind (known.cur.is, w.if-cur-len-then-input-eq69.is, w.element-input-4.is, wp.if-input-eq43.is, w.cur-2.is, w.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+          | inr wm ↦ grind (known.cur.is, w.if-cur-len-then-input-eq69.is, w.element-input-4.is, wm.if-input-eq45-else-input-eq43.is, w.cur-2.is, w.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+        ]
+      | inr w ↦ elim w.not-then-cur-len-then-input-eq69.branch [
+          | inl wge ↦ grind (known.cur.is, wge.if-cur-len-then-input-eq69.is, w.cur-is, known.len-len.ensures.value)
+          | inr wns ↦ grind (known.cur.is, wns.if-cur-len-then-input-eq69.is, wns.element-input-4.is, wns.if-input-eq43.is, wns.if-input-eq45-else-input-eq43.is, w.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+        ]
+    ] in
+  let hbad : (leb (length input) known.after-if-cur-len-then-input-eq69.cur || not (is_digit_byte (get_or input known.after-if-cur-len-then-input-eq69.cur 0))) ≡ true =
+    elim known.after-if-cur-len-then-input-eq69-3.branch [
+      | inl wge ↦ grind (wge.if-cur-len-then-input-eq69-2.is, known.len-len.ensures.value)
+      | inr wnd ↦ grind (wnd.if-cur-len-then-input-eq69-2.is, wnd.element-input-4.is, wnd.is_digit-else-cur-len-2.ensures.spec, wnd.if-not-is_digit-else-cur-len.is, known.len-len.ensures.value, get_elem?-eq-get_or)
+    ] in
+  let hexp : spec_scan_number_exp input known.after-if-cur-len-2.cur ≡ Err (mk_err 8 known.after-if-cur-len-then-input-eq69.cur) =
+    elim known.after-if-input-eq101.branch [
+      | inl we ↦ grind (known.if-cur-len-3.is, known.element-input-3.is, we.if-input-eq101.is, hsign, hbad, known.len-len.ensures.value, get_elem?-eq-get_or)
+      | inr wE ↦ grind (known.if-cur-len-3.is, known.element-input-3.is, wE.if-input-eq69.is, hsign, hbad, known.len-len.ensures.value, get_elem?-eq-get_or)
+    ] in
+  grind (h1, h2, hexp, known.new-then-not-is_digit-2.ensures.fields)
+
+pub parser-scan_number-returns-clause-spec_eq {𝓁} : parser-scan_number-returns-clause-spec_eq-goal {𝓁}
+parser-scan_number-returns-clause-spec_eq known =
+  let input = known.args.input.now in
+  let h0 : cond (eqb (get_or input known.args.pos 0) 45) (known.args.pos + 1) known.args.pos ≡ known.if-input-eq45.cur =
+    elim known.if-input-eq45.branch [
+      | inl w ↦ grind (known.element-input.is, w.if-input-eq45.is, w.cur.is, w.cur-is, get_elem?-eq-get_or)
+      | inr w ↦ grind (known.element-input.is, w.if-input-eq45.is, w.cur-is, get_elem?-eq-get_or)
+    ] in
+  let hcl0 : known.if-input-eq45.cur < length input =
+    elim known.if-input-eq45.branch [
+      | inl w ↦ omega (w.cur-is, w.if-cur-len.is, known.len-len.ensures.value)
+      | inr w ↦ omega (w.cur-is, known.requires.in_bounds)
+    ] in
+  let h1 : spec_scan_number input known.args.pos ≡ spec_scan_number_frac input known.if-first_digit-eq48.cur =
+    elim known.if-first_digit-eq48.branch [
+      | inl w ↦
+        let hnotlead : (ltb (known.if-input-eq45.cur + 1) (length input) && is_digit_byte (get_or input (known.if-input-eq45.cur + 1) 0)) ≡ false =
+          elim w.not-then-cur-len.branch [
+            | inl wge ↦ grind (w.cur.is, wge.if-cur-len-then-first_digit-eq48.is, known.len-len.ensures.value)
+            | inr wnd ↦ grind (w.cur.is, wnd.if-cur-len-then-first_digit-eq48.is, wnd.element-input-3.is, wnd.is_digit.ensures.spec, wnd.if-is_digit.is, known.len-len.ensures.value, get_elem?-eq-get_or)
+          ] in
+        grind (h0, hcl0, known.element-input-2.is, w.if-first_digit-eq48.is, w.cur.is, w.cur-is, hnotlead, get_elem?-eq-get_or)
+      | inr w ↦
+        grind (h0, hcl0, known.element-input-2.is, w.if-first_digit-eq48.is, w.if-first_digit-ge49.is, w.if-first_digit-le57.is, w.skip_digits-cur.ensures.scalar_eq, w.cur-is, get_elem?-eq-get_or)
+    ] in
+  let h2 : spec_scan_number_frac input known.if-first_digit-eq48.cur ≡ spec_scan_number_exp input known.after-if-cur-len-2.cur =
+    elim known.after-if-cur-len-2.branch [
+      | inl w ↦ grind (w.if-cur-len-2.is, w.element-input-3.is, w.if-input-eq46.is, w.cur.is, w.if-cur-len-then-input-eq46.is, w.element-input-4.is, w.is_digit-else-cur-len.ensures.spec, w.if-not-is_digit.is, w.skip_digits-cur-then-input-eq46.ensures.scalar_eq, w.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+      | inr w ↦ elim w.not-then-cur-len-2.branch [
+          | inl wge ↦ grind (wge.if-cur-len-2.is, w.cur-is, known.len-len.ensures.value)
+          | inr wnd ↦ grind (wnd.if-cur-len-2.is, wnd.element-input-3.is, wnd.if-input-eq46.is, w.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+        ]
+    ] in
+  let h3 : spec_scan_number_exp input known.after-if-cur-len-2.cur ≡ Ok known.after-if-cur-len-3.cur =
+    elim known.after-if-cur-len-3.branch [
+      | inl w ↦
+        let hsign : cond (ltb (known.after-if-cur-len-2.cur + 1) (length input) && (eqb (get_or input (known.after-if-cur-len-2.cur + 1) 0) 43 || eqb (get_or input (known.after-if-cur-len-2.cur + 1) 0) 45)) (known.after-if-cur-len-2.cur + 1 + 1) (known.after-if-cur-len-2.cur + 1) ≡ w.after-if-cur-len-then-input-eq69.cur =
+          elim w.after-if-cur-len-then-input-eq69.branch [
+            | inl ws ↦ elim ws.after-if-input-eq43.branch [
+                | inl wp ↦ grind (w.cur.is, ws.if-cur-len-then-input-eq69.is, ws.element-input-4.is, wp.if-input-eq43.is, ws.cur-2.is, ws.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+                | inr wm ↦ grind (w.cur.is, ws.if-cur-len-then-input-eq69.is, ws.element-input-4.is, wm.if-input-eq45-else-input-eq43.is, ws.cur-2.is, ws.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+              ]
+            | inr ws ↦ elim ws.not-then-cur-len-then-input-eq69.branch [
+                | inl wge ↦ grind (w.cur.is, wge.if-cur-len-then-input-eq69.is, ws.cur-is, known.len-len.ensures.value)
+                | inr wns ↦ grind (w.cur.is, wns.if-cur-len-then-input-eq69.is, wns.element-input-4.is, wns.if-input-eq43.is, wns.if-input-eq45-else-input-eq43.is, ws.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+              ]
+          ] in
+        elim w.after-if-input-eq101.branch [
+          | inl we ↦ grind (w.if-cur-len-3.is, w.element-input-3.is, we.if-input-eq101.is, hsign, w.if-cur-len-then-input-eq69-2.is, w.element-input-4.is, w.is_digit-else-cur-len-2.ensures.spec, w.if-not-is_digit-else-cur-len.is, w.skip_digits-cur-then-input-eq69.ensures.scalar_eq, w.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+          | inr wE ↦ grind (w.if-cur-len-3.is, w.element-input-3.is, wE.if-input-eq69.is, hsign, w.if-cur-len-then-input-eq69-2.is, w.element-input-4.is, w.is_digit-else-cur-len-2.ensures.spec, w.if-not-is_digit-else-cur-len.is, w.skip_digits-cur-then-input-eq69.ensures.scalar_eq, w.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+        ]
+      | inr w ↦ elim w.not-then-cur-len-3.branch [
+          | inl wge ↦ grind (wge.if-cur-len-3.is, w.cur-is, known.len-len.ensures.value)
+          | inr wne ↦ grind (wne.if-cur-len-3.is, wne.element-input-3.is, wne.if-input-eq101.is, wne.if-input-eq69.is, w.cur-is, known.len-len.ensures.value, get_elem?-eq-get_or)
+        ]
+    ] in
+  grind (h1, h2, h3)
+
+-- ---- Goal proofs for `scan_string`
+
+scan_string_unfold :
+  (input : List ℕ) (start cur : ℕ) →
+  cur < length input →
+  spec_scan_string_from input start cur
+    ≡ (let p = scan_while is_plain_str_byte input cur in
+       cond (leb (length input) p)
+         (Err (mk_err 1 start))
+         (let b = get_or input p 0 in
+          cond (eqb b 34) (Ok (p + 1))
+            (cond (eqb b 92)
+              (elim (spec_validate_escape input p) [
+                | Err e ↦ Err e
+                | Ok next ↦ spec_scan_string_fuel input start next (length input - cur - 1)
+              ])
+              (cond (ltb b 32)
+                (Err (mk_err 7 p))
+                (elim (spec_validate_utf8_multibyte input p) [
+                  | Err e ↦ Err e
+                  | Ok next ↦ spec_scan_string_fuel input start next (length input - cur - 1)
+                ])))))
+unfolding spec_scan_string_fuel
+scan_string_unfold input start cur hlt =
+  let hfuel : length input - cur ≡ suc (length input - cur - 1) = omega in
+  rw hfuel (grind hlt)
+
+pub parser-scan_string-returns-then-cur-len-clause-spec_eq {𝓁} :
+  parser-scan_string-returns-then-cur-len-clause-spec_eq-goal {𝓁}
+parser-scan_string-returns-then-cur-len-clause-spec_eq known =
+  let hu = scan_string_unfold known.args.input.now known.args.pos known.loop-cur.cur (omega (known.loop-cur-test.is, known.len-len.ensures.value)) in
+  let hstep : spec_scan_string_from known.args.input.now known.args.pos known.loop-cur.cur ≡ Err (mk_err 1 known.args.pos) =
+    hu ∙ grind (known.skip_plain_string-plain_end.ensures.scalar_eq, known.if-cur-len.is, known.len-len.ensures.value) in
+  grind (known.new.ensures.fields, known.loop-cur.invariant.2, hstep)
+
+pub parser-scan_string-returns-then-b-eq34-clause-spec_eq {𝓁} :
+  parser-scan_string-returns-then-b-eq34-clause-spec_eq-goal {𝓁}
+parser-scan_string-returns-then-b-eq34-clause-spec_eq known =
+  let hu = scan_string_unfold known.args.input.now known.args.pos known.loop-cur.cur (omega (known.loop-cur-test.is, known.len-len.ensures.value)) in
+  let hstep : spec_scan_string_from known.args.input.now known.args.pos known.loop-cur.cur ≡ Ok (known.skip_plain_string-plain_end.result + 1) =
+    hu ∙ grind (known.skip_plain_string-plain_end.ensures.scalar_eq, known.if-cur-len.is, known.len-len.ensures.value, known.element-input.is, known.if-b-eq34.is, get_elem?-eq-get_or) in
+  grind (known.loop-cur.invariant.2, hstep)
+
+pub parser-scan_string-returns-in_err-cur-clause-spec_eq {𝓁} :
+  parser-scan_string-returns-in_err-cur-clause-spec_eq-goal {𝓁}
+parser-scan_string-returns-in_err-cur-clause-spec_eq known =
+  let hu = scan_string_unfold known.args.input.now known.args.pos known.loop-cur.cur (omega (known.loop-cur-test.is, known.len-len.ensures.value)) in
+  let hstep : spec_scan_string_from known.args.input.now known.args.pos known.loop-cur.cur ≡ Err known.in_err-cur.field-0 =
+    hu ∙ grind (known.skip_plain_string-plain_end.ensures.scalar_eq, known.if-cur-len.is, known.len-len.ensures.value,
+        known.element-input.is, known.if-b-eq34.is, known.if-b-eq92.is,
+        known.validate_escape-cur.ensures.spec_eq, known.in_err-cur.is, get_elem?-eq-get_or) in
+  grind (known.loop-cur.invariant.2, hstep)
+
+pub parser-scan_string-returns-then-b-lt32-clause-spec_eq {𝓁} :
+  parser-scan_string-returns-then-b-lt32-clause-spec_eq-goal {𝓁}
+parser-scan_string-returns-then-b-lt32-clause-spec_eq known =
+  let hu = scan_string_unfold known.args.input.now known.args.pos known.loop-cur.cur (omega (known.loop-cur-test.is, known.len-len.ensures.value)) in
+  let hstep : spec_scan_string_from known.args.input.now known.args.pos known.loop-cur.cur ≡ Err (mk_err 7 known.skip_plain_string-plain_end.result) =
+    hu ∙ grind (known.skip_plain_string-plain_end.ensures.scalar_eq, known.if-cur-len.is, known.len-len.ensures.value,
+        known.element-input.is, known.if-b-eq34.is, known.if-b-eq92.is, known.if-b-lt32.is, get_elem?-eq-get_or) in
+  grind (known.new-then-b-lt32.ensures.fields, known.loop-cur.invariant.2, hstep)
+
+pub parser-scan_string-returns-in_err-cur-2-clause-spec_eq {𝓁} :
+  parser-scan_string-returns-in_err-cur-2-clause-spec_eq-goal {𝓁}
+parser-scan_string-returns-in_err-cur-2-clause-spec_eq known =
+  let hu = scan_string_unfold known.args.input.now known.args.pos known.loop-cur.cur (omega (known.loop-cur-test.is, known.len-len.ensures.value)) in
+  let hstep : spec_scan_string_from known.args.input.now known.args.pos known.loop-cur.cur ≡ Err known.in_err-cur-2.field-0 =
+    hu ∙ grind (known.skip_plain_string-plain_end.ensures.scalar_eq, known.if-cur-len.is, known.len-len.ensures.value,
+        known.element-input.is, known.if-b-eq34.is, known.if-b-eq92.is, known.if-b-lt32.is,
+        known.validate_utf8_multibyte-cur.ensures.spec_eq, known.in_err-cur-2.is, get_elem?-eq-get_or) in
+  grind (known.loop-cur.invariant.2, hstep)
+
+pub parser-scan_string-loop-cur-preserved {𝓁} : parser-scan_string-loop-cur-preserved-goal {𝓁}
+parser-scan_string-loop-cur-preserved known =
+  let input = known.args.input.now in
+  let hu = scan_string_unfold input known.args.pos known.loop-cur.cur (omega (known.loop-cur-test.is, known.len-len.ensures.value)) in
+  elim known.if-b-eq92.branch [
+    | inl w ↦
+      let ha = w.validate_escape-cur.ensures.advances _ w.in_ok-cur.is in
+      let hstep : spec_scan_string_from input known.args.pos known.loop-cur.cur
+                  ≡ spec_scan_string_fuel input known.args.pos w.in_ok-cur.field-0 (length input - known.loop-cur.cur - 1) =
+        hu ∙ grind (known.skip_plain_string-plain_end.ensures.scalar_eq, known.if-cur-len.is, known.len-len.ensures.value,
+            known.element-input.is, known.if-b-eq34.is, w.if-b-eq92.is,
+            w.validate_escape-cur.ensures.spec_eq, w.in_ok-cur.is, get_elem?-eq-get_or) in
+      let hir = spec_scan_string_fuel_irrel input known.args.pos (length input - w.in_ok-cur.field-0) (length input - known.loop-cur.cur - 1) w.in_ok-cur.field-0
+        omega (omega (known.skip_plain_string-plain_end.ensures.mono.0, ha.0, ha.1)) in
+      ( omega (w.cur-is, known.loop-cur.invariant.0, known.skip_plain_string-plain_end.ensures.mono.0, ha.0)
+      , omega (w.cur-is, ha.1, known.len-len.ensures.value)
+      , rw w.cur-is (hir ∙ sym hstep ∙ known.loop-cur.invariant.2)
+      )
+    | inr w ↦
+      let ha = w.validate_utf8_multibyte-cur.ensures.advances _ w.in_ok-cur-2.is in
+      let hstep : spec_scan_string_from input known.args.pos known.loop-cur.cur
+                  ≡ spec_scan_string_fuel input known.args.pos w.in_ok-cur-2.field-0 (length input - known.loop-cur.cur - 1) =
+        hu ∙ grind (known.skip_plain_string-plain_end.ensures.scalar_eq, known.if-cur-len.is, known.len-len.ensures.value,
+            known.element-input.is, known.if-b-eq34.is, w.if-b-eq92.is, w.if-b-lt32.is,
+            w.validate_utf8_multibyte-cur.ensures.spec_eq, w.in_ok-cur-2.is, get_elem?-eq-get_or) in
+      let hir = spec_scan_string_fuel_irrel input known.args.pos (length input - w.in_ok-cur-2.field-0) (length input - known.loop-cur.cur - 1) w.in_ok-cur-2.field-0
+        omega (omega (known.skip_plain_string-plain_end.ensures.mono.0, ha.0, ha.1)) in
+      ( omega (w.cur-is, known.loop-cur.invariant.0, known.skip_plain_string-plain_end.ensures.mono.0, ha.0)
+      , omega (w.cur-is, ha.1, known.len-len.ensures.value)
+      , rw w.cur-is (hir ∙ sym hstep ∙ known.loop-cur.invariant.2)
+      )
+  ]
+
+pub parser-scan_string-returns-clause-spec_eq {𝓁} : parser-scan_string-returns-clause-spec_eq-goal {𝓁}
+unfolding spec_scan_string_fuel
+parser-scan_string-returns-clause-spec_eq known =
+  let hzero : length known.args.input.now - known.loop-cur.cur ≡ 0 = omega (known.loop-cur-test.is, known.len-len.ensures.value) in
+  let hstep : spec_scan_string_from known.args.input.now known.args.pos known.loop-cur.cur ≡ Err (mk_err 1 known.args.pos) =
+    ap (spec_scan_string_fuel known.args.input.now known.args.pos known.loop-cur.cur) hzero in
+  grind (known.new-2.ensures.fields, known.loop-cur.invariant.2, hstep)
+
+-- ---- Goal proofs for `validate_with_limits`
+
+pub parser-validate_with_limits-returns-in_err-step-clause-refines_spec {𝓁} :
+  parser-validate_with_limits-returns-in_err-step-clause-refines_spec-goal {𝓁}
+parser-validate_with_limits-returns-in_err-step-clause-refines_spec known =
+  let hfail = known.validate_step-step.ensures.step_err _ known.in_err-step.is in
+  let hrun = spec_run_fail known.args.input.now known.args.limits.max_depth known.args.limits.max_nodes
+    known.loop-pos.pos known.loop-pos.state known.loop-pos.stack known.loop-pos.node_count known.in_err-step.field-0 hfail in
+  sym hrun ∙ known.loop-pos.invariant.1
+
+pub parser-validate_with_limits-loop-pos-preserved {𝓁} :
+  parser-validate_with_limits-loop-pos-preserved-goal {𝓁}
+parser-validate_with_limits-loop-pos-preserved known =
+  let hok = known.validate_step-step.ensures.step_ok _ known.in_ok-step.is in
+  let hcont = hok.1 known.if-done.is in
+  let hrun = spec_run_cont known.args.input.now known.args.limits.max_depth known.args.limits.max_nodes
+    known.loop-pos.pos known.loop-pos.state known.loop-pos.stack known.loop-pos.node_count
+    known.in_ok-step.field-0.pos known.in_ok-step.field-0.state known.in_ok-step.field-0.node_count
+    known.borrow-validate_step.new
+    (omega (known.loop-pos.invariant.0, known.len-len.ensures.value))
+    hcont.1 in
+  ( omega (hok.0, known.len-len.ensures.value)
+  , sym hrun ∙ known.loop-pos.invariant.1
+  )
+
+pub parser-validate_with_limits-returns-then-pos-len-clause-refines_spec {𝓁} :
+  parser-validate_with_limits-returns-then-pos-len-clause-refines_spec-goal {𝓁}
+parser-validate_with_limits-returns-then-pos-len-clause-refines_spec known =
+  elim known.after-loop-pos.branch [
+    | inl w ↦
+      let hdone = (w.validate_step-step.ensures.step_ok _ w.in_ok-step.is).2 w.if-done.is in
+      let hrun = spec_run_done known.args.input.now known.args.limits.max_depth known.args.limits.max_nodes
+        known.loop-pos.pos known.loop-pos.state known.loop-pos.stack known.loop-pos.node_count
+        w.in_ok-step.field-0.pos hdone in
+      let heval : spec_eval known.args.input.now known.args.limits ≡ spec_finish_ws known.args.input.now known.after-loop-pos.pos =
+        sym known.loop-pos.invariant.1 ∙ hrun ∙ ap (spec_finish_ws known.args.input.now) (sym w.pos-is) in
+      grind (heval, known.skip_ws-pos.ensures.scalar_eq, known.if-pos-len.is, known.len-len.ensures.value, known.new.ensures.fields)
+    | inr w ↦ absurd (omega (w.loop-pos-test.is, known.loop-pos.invariant.0))
+  ]
+
+pub parser-validate_with_limits-returns-clause-refines_spec {𝓁} :
+  parser-validate_with_limits-returns-clause-refines_spec-goal {𝓁}
+parser-validate_with_limits-returns-clause-refines_spec known =
+  elim known.after-loop-pos.branch [
+    | inl w ↦
+      let hdone = (w.validate_step-step.ensures.step_ok _ w.in_ok-step.is).2 w.if-done.is in
+      let hrun = spec_run_done known.args.input.now known.args.limits.max_depth known.args.limits.max_nodes
+        known.loop-pos.pos known.loop-pos.state known.loop-pos.stack known.loop-pos.node_count
+        w.in_ok-step.field-0.pos hdone in
+      let heval : spec_eval known.args.input.now known.args.limits ≡ spec_finish_ws known.args.input.now known.after-loop-pos.pos =
+        sym known.loop-pos.invariant.1 ∙ hrun ∙ ap (spec_finish_ws known.args.input.now) (sym w.pos-is) in
+      grind (heval, known.skip_ws-pos.ensures.scalar_eq, known.if-pos-len.is, known.len-len.ensures.value)
+    | inr w ↦ absurd (omega (w.loop-pos-test.is, known.loop-pos.invariant.0))
+  ]
+
+-- ---- Goal proofs for `parse_with_limits`
+
+pub parser-parse_with_limits-returns-in_err-step-clause-refines_spec {𝓁} :
+  parser-parse_with_limits-returns-in_err-step-clause-refines_spec-goal {𝓁}
+parser-parse_with_limits-returns-in_err-step-clause-refines_spec known =
+  let hfail = known.parse_step-step.ensures.step_err _ known.in_err-step.is in
+  let hrun = spec_run_fail known.args.input.now known.args.limits.max_depth known.args.limits.max_nodes
+    known.loop-pos.pos known.loop-pos.state (map_bool (λ f. f.is_object) known.loop-pos.stack) (length known.loop-pos.nodes)
+    known.in_err-step.field-0 hfail in
+  sym hrun ∙ known.loop-pos.invariant.2
+
+pub parser-parse_with_limits-loop-pos-preserved {𝓁} :
+  parser-parse_with_limits-loop-pos-preserved-goal {𝓁}
+parser-parse_with_limits-loop-pos-preserved known =
+  let hok = known.parse_step-step.ensures.step_ok _ known.in_ok-step.is in
+  let hcont = hok.1 known.if-done.is in
+  let hrun = spec_run_cont known.args.input.now known.args.limits.max_depth known.args.limits.max_nodes
+    known.loop-pos.pos known.loop-pos.state (map_bool (λ f. f.is_object) known.loop-pos.stack) (length known.loop-pos.nodes)
+    known.in_ok-step.field-0.pos known.in_ok-step.field-0.state (length known.borrow-parse_step.new)
+    (map_bool (λ f. f.is_object) known.borrow-parse_step-2.new)
+    (omega (known.loop-pos.invariant.0, known.len-len.ensures.value))
+    hcont.1 in
+  ( omega (hok.0, known.len-len.ensures.value)
+  , rw known.len-len.ensures.value known.parse_step-step.ensures.nodes_ok
+  , sym hrun ∙ known.loop-pos.invariant.2
+  )
+
+pub parser-parse_with_limits-returns-then-pos-len-clause-refines_spec {𝓁} :
+  parser-parse_with_limits-returns-then-pos-len-clause-refines_spec-goal {𝓁}
+parser-parse_with_limits-returns-then-pos-len-clause-refines_spec known =
+  elim known.after-loop-pos.branch [
+    | inl w ↦
+      let hdone = (w.parse_step-step.ensures.step_ok _ w.in_ok-step.is).2 w.if-done.is in
+      let hrun = spec_run_done known.args.input.now known.args.limits.max_depth known.args.limits.max_nodes
+        known.loop-pos.pos known.loop-pos.state (map_bool (λ f. f.is_object) known.loop-pos.stack) (length known.loop-pos.nodes)
+        w.in_ok-step.field-0.pos hdone in
+      let heval : spec_eval known.args.input.now known.args.limits ≡ spec_finish_ws known.args.input.now known.after-loop-pos.pos =
+        sym known.loop-pos.invariant.2 ∙ hrun ∙ ap (spec_finish_ws known.args.input.now) (sym w.pos-is) in
+      grind (heval, known.skip_ws-pos.ensures.scalar_eq, known.if-pos-len.is, known.len-len.ensures.value, known.new.ensures.fields)
+    | inr w ↦ absurd (omega (w.loop-pos-test.is, known.loop-pos.invariant.0))
+  ]
+
+pub parser-parse_with_limits-returns-clause-refines_spec {𝓁} :
+  parser-parse_with_limits-returns-clause-refines_spec-goal {𝓁}
+parser-parse_with_limits-returns-clause-refines_spec known =
+  elim known.after-loop-pos.branch [
+    | inl w ↦
+      let hdone = (w.parse_step-step.ensures.step_ok _ w.in_ok-step.is).2 w.if-done.is in
+      let hrun = spec_run_done known.args.input.now known.args.limits.max_depth known.args.limits.max_nodes
+        known.loop-pos.pos known.loop-pos.state (map_bool (λ f. f.is_object) known.loop-pos.stack) (length known.loop-pos.nodes)
+        w.in_ok-step.field-0.pos hdone in
+      let heval : spec_eval known.args.input.now known.args.limits ≡ spec_finish_ws known.args.input.now known.after-loop-pos.pos =
+        sym known.loop-pos.invariant.2 ∙ hrun ∙ ap (spec_finish_ws known.args.input.now) (sym w.pos-is) in
+      grind (heval, known.skip_ws-pos.ensures.scalar_eq, known.if-pos-len.is, known.len-len.ensures.value)
+    | inr w ↦ absurd (omega (w.loop-pos-test.is, known.loop-pos.invariant.0))
+  ]

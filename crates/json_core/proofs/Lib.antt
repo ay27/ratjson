@@ -1,6 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Swar
+pub from Swar use *
+pub mod Utf8
+pub from Utf8 use *
+pub mod Parser
+pub from Parser use *
+
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front, at_set_other, at_set_same
 from Rattle.json_core.crate.needs use
@@ -62,7 +69,7 @@ valid_nodes-set ilen nodes idx node hidx hn hnode i x hget =
       grind (hlen, hn i x old_eq)
   ]
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc, valid_node-mono, valid_nodes-push, valid_nodes-set)
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc, valid_node-mono, valid_nodes-push, valid_nodes-set, length-map_bool, map_bool-append, map_bool-take, get_elem?-map_bool-some, get_elem?-map_bool-none, get_or-map_bool)
 
 pub parser-push_node-returns-clause-ok_post {𝓁} : parser-push_node-returns-clause-ok_post-goal {𝓁}
 parser-push_node-returns-clause-ok_post known idx heq =
