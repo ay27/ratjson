@@ -11,6 +11,20 @@ from Rattle.json_core.specs.Parser use
 from Rattle.json_core.specs.RoundTrip use
     map_fmt_frame, map_frame_view, map_node_view, spec_fmt_run, spec_tape_eval, spec_tape_run
 from Rattle.json_core.crate.given use
+    diff-append_pointer_index-given,
+    diff-append_pointer_token-given,
+    diff-diff_arrays-given,
+    diff-diff_objects-given,
+    diff-diff_tapes-given,
+    diff-format_diff_json-given,
+    diff-push_json_escaped_string-given,
+    diff-push_reversed-given,
+    keys-cmp_bytes-given,
+    keys-dedup_sorted_keys_last_wins-given,
+    keys-extract_object_keys-given,
+    keys-merge_key_runs-given,
+    keys-mergesort_pass-given,
+    keys-sort_key_refs-given,
     num-biguint_from_digits-given,
     num-extract_exact_digits-given,
     num-impl-BigUint-add_u32-given,
@@ -27,6 +41,9 @@ from Rattle.json_core.crate.given use
     num-scan_exp_digits-given,
     num-scan_frac_digits-given,
     num-scan_int_digits-given,
+    options-check_no_duplicate_keys-given,
+    options-check_object_dups-given,
+    options-validate_jsonl_line-given,
     parser-match_false-given,
     parser-match_null-given,
     parser-match_true-given,
@@ -35,6 +52,7 @@ from Rattle.json_core.crate.given use
     parser-validate_with_limits-given,
     query-eq_bytes-given,
     query-parse_array_index-given,
+    query-query_many-given,
     query-query_path-given,
     query-query_pointer-given,
     query-step_array-given,
@@ -346,4 +364,148 @@ abbrev pub num-parse_f64_fallback {𝓁} : num-parse_f64_fallback-given {𝓁, _
 num-parse_f64_fallback = record {
   loop-step = λ now. now.step ≤ 53;
   loop-step-measure = λ now. 53 - now.step;
+}
+
+abbrev pub query-query_many {𝓁} : query-query_many-given {𝓁, _}
+query-query_many = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub keys-cmp_bytes {𝓁} : keys-cmp_bytes-given {𝓁, _}
+keys-cmp_bytes = record {
+  loop-i = λ now. now.i ≤ now.min_len;
+  loop-i-measure = λ now. now.min_len - now.i;
+}
+
+abbrev pub keys-extract_object_keys {𝓁} : keys-extract_object_keys-given {𝓁, _}
+keys-extract_object_keys = record {
+  loop-child = λ now. now.end_idx ≤ now.nlen;
+  loop-child-measure = λ now. now.end_idx - now.child;
+}
+
+abbrev pub keys-merge_key_runs {𝓁} : keys-merge_key_runs-given {𝓁, _}
+keys-merge_key_runs = record {
+  loop-k = λ now.
+    (now.args.lo ≤ now.k)
+    × (now.k ≤ now.args.hi)
+    × (now.args.lo ≤ now.i)
+    × (now.i ≤ now.args.mid)
+    × (now.args.mid ≤ now.j)
+    × (now.j ≤ now.args.hi)
+    × (now.args.hi ≤ length now.args.src.now)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (length now.args.dst.old ≡ length now.args.src.now);
+  loop-k-measure = λ now. now.args.hi - now.k;
+}
+
+abbrev pub keys-mergesort_pass {𝓁} : keys-mergesort_pass-given {𝓁, _}
+keys-mergesort_pass = record {
+  loop-lo = λ now.
+    (now.lo ≤ now.n)
+    × (1 ≤ now.args.width)
+    × (length now.keys.old ≡ now.n)
+    × (length now.scratch.old ≡ now.n);
+  loop-lo-measure = λ now. now.n - now.lo;
+  loop-cp = λ now.
+    (now.cp ≤ now.n)
+    × (length now.keys.old ≡ now.n)
+    × (length now.scratch.old ≡ now.n);
+  loop-cp-measure = λ now. now.n - now.cp;
+}
+
+abbrev pub keys-sort_key_refs {𝓁} : keys-sort_key_refs-given {𝓁, _}
+keys-sort_key_refs = record {
+  loop-init_i = λ now.
+    (now.init_i ≤ now.n)
+    × (length now.scratch ≡ now.init_i)
+    × (length now.keys.old ≡ now.n);
+  loop-init_i-measure = λ now. now.n - now.init_i;
+  loop-width = λ now.
+    (1 ≤ now.width)
+    × (length now.keys.old ≡ now.n)
+    × (length now.scratch ≡ now.n);
+  loop-width-measure = λ now. now.n - now.width;
+}
+
+abbrev pub keys-dedup_sorted_keys_last_wins {𝓁} : keys-dedup_sorted_keys_last_wins-given {𝓁, _}
+keys-dedup_sorted_keys_last_wins = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub options-check_object_dups {𝓁} : options-check_object_dups-given {𝓁, _}
+options-check_object_dups = record {
+  loop-i = λ now. (now.i ≤ now.stop) × (now.stop + 1 ≡ now.limit);
+  loop-i-measure = λ now. now.stop - now.i;
+}
+
+abbrev pub options-check_no_duplicate_keys {𝓁} : options-check_no_duplicate_keys-given {𝓁, _}
+options-check_no_duplicate_keys = record {
+  loop-idx = λ now. now.idx ≤ now.nlen;
+  loop-idx-measure = λ now. now.nlen - now.idx;
+}
+
+abbrev pub options-validate_jsonl_line {𝓁} : options-validate_jsonl_line-given {𝓁, _}
+options-validate_jsonl_line = record {
+  loop-end = λ now. now.end ≤ length now.line.now;
+  loop-end-measure = λ now. now.end;
+}
+
+abbrev pub diff-append_pointer_index {𝓁} : diff-append_pointer_index-given {𝓁, _}
+diff-append_pointer_index = record {
+  loop-n = λ now. now.n ≤ 20;
+  loop-n-measure = λ now. 20 - now.n;
+  loop-n-2 = λ now. now.n ≤ 20;
+  loop-n-2-measure = λ now. now.n;
+}
+
+abbrev pub diff-append_pointer_token {𝓁} : diff-append_pointer_token-given {𝓁, _}
+diff-append_pointer_token = record {
+  loop-i = λ now. now.i ≤ now.tlen;
+  loop-i-measure = λ now. now.tlen - now.i;
+}
+
+abbrev pub diff-push_reversed {𝓁} : diff-push_reversed-given {𝓁, _}
+diff-push_reversed = record {
+  loop-children = λ now. ⊤;
+  loop-children-measure = λ now. length now.children;
+}
+
+abbrev pub diff-diff_arrays {𝓁} : diff-diff_arrays-given {𝓁, _}
+diff-diff_arrays = record {
+  loop-ca = λ now. (now.end_a ≤ now.nlen_a) × (now.end_b ≤ now.nlen_b);
+  loop-ca-measure = λ now. now.end_a - now.ca;
+  loop-ca-2 = λ now. now.end_a ≤ now.nlen_a;
+  loop-ca-2-measure = λ now. now.end_a - now.ca;
+  loop-cb = λ now. now.end_b ≤ now.nlen_b;
+  loop-cb-measure = λ now. now.end_b - now.cb;
+}
+
+abbrev pub diff-diff_objects {𝓁} : diff-diff_objects-given {𝓁, _}
+diff-diff_objects = record {
+  loop-ia = λ now. (now.ia ≤ now.la) × (now.ib ≤ now.lb);
+  loop-ia-measure = λ now. (now.la - now.ia) + (now.lb - now.ib);
+  loop-ia-2 = λ now. now.ia ≤ now.la;
+  loop-ia-2-measure = λ now. now.la - now.ia;
+  loop-ib = λ now. now.ib ≤ now.lb;
+  loop-ib-measure = λ now. now.lb - now.ib;
+}
+
+abbrev pub diff-diff_tapes {𝓁} : diff-diff_tapes-given {𝓁, _}
+diff-diff_tapes = record {
+  loop-steps = λ now. now.steps ≤ now.max_steps;
+  loop-steps-measure = λ now. now.max_steps - now.steps;
+}
+
+abbrev pub diff-push_json_escaped_string {𝓁} : diff-push_json_escaped_string-given {𝓁, _}
+diff-push_json_escaped_string = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub diff-format_diff_json {𝓁} : diff-format_diff_json-given {𝓁, _}
+diff-format_diff_json = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
 }

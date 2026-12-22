@@ -1,0 +1,264 @@
+//! Shared object-key extraction, unescaping arena, and O(k log k) stable iterative mergesort.
+//!
+//! Used by both strict duplicate-key checking (`options.rt`) and structural JSON diff (`diff.rt`).
+
+use crate::query::next_sibling_idx;
+use crate::types::{FLAG_HAS_ESCAPE, TAG_KEY, TAG_OBJECT_START, TapeNode};
+use crate::utf8::unescape_string;
+
+/// Lightweight `Copy` handle referencing a key's unescaped UTF-8 bytes in either `input`
+/// (zero-copy fast path when `FLAG_HAS_ESCAPE == 0`) or the temporary unescape `arena`.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct KeyRef {
+    pub from_arena: bool,
+    pub start: usize,
+    pub end: usize,
+    pub key_offset: usize,
+    pub val_idx: usize,
+}
+
+#[total]
+pub(crate) fn cmp_bytes(a: &[u8], b: &[u8]) -> i8 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i: usize = 0;
+    while i < min_len {
+        if a[i] < b[i] {
+            return -1;
+        }
+        if a[i] > b[i] {
+            return 1;
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        -1
+    } else if a.len() > b.len() {
+        1
+    } else {
+        0
+    }
+}
+
+#[total]
+pub(crate) fn cmp_key_ref(
+    input_a: &[u8],
+    arena_a: &[u8],
+    ka: KeyRef,
+    input_b: &[u8],
+    arena_b: &[u8],
+    kb: KeyRef,
+) -> i8 {
+    let sa = if ka.from_arena {
+        if ka.start <= ka.end && ka.end <= arena_a.len() {
+            &arena_a[ka.start..ka.end]
+        } else {
+            &[]
+        }
+    } else if ka.start <= ka.end && ka.end <= input_a.len() {
+        &input_a[ka.start..ka.end]
+    } else {
+        &[]
+    };
+    let sb = if kb.from_arena {
+        if kb.start <= kb.end && kb.end <= arena_b.len() {
+            &arena_b[kb.start..kb.end]
+        } else {
+            &[]
+        }
+    } else if kb.start <= kb.end && kb.end <= input_b.len() {
+        &input_b[kb.start..kb.end]
+    } else {
+        &[]
+    };
+    cmp_bytes(sa, sb)
+}
+
+/// Extracts ONLY the direct keys of the object starting at `obj_idx`, jumping over nested
+/// containers in O(1) via `next_sibling_idx`. Unescapes a key only when `FLAG_HAS_ESCAPE != 0`.
+#[total]
+pub(crate) fn extract_object_keys(
+    input: &[u8],
+    nodes: &[TapeNode],
+    obj_idx: usize,
+    arena: &mut Vec<u8>,
+    keys: &mut Vec<KeyRef>,
+) {
+    let nlen = nodes.len();
+    if obj_idx >= nlen {
+        return;
+    }
+    let obj = nodes[obj_idx];
+    if obj.tag != TAG_OBJECT_START {
+        return;
+    }
+    let end_idx = if obj.extra < nlen { obj.extra } else { nlen };
+    let mut child = obj_idx + 1;
+    while child < end_idx {
+        let key_node = nodes[child];
+        if key_node.tag != TAG_KEY {
+            break;
+        }
+        let val_idx = child + 1;
+        if val_idx >= end_idx {
+            break;
+        }
+        let key_off = key_node.start.saturating_sub(1);
+        if key_node.start <= key_node.end && key_node.end <= input.len() {
+            if (key_node.flags & FLAG_HAS_ESCAPE) == 0 {
+                keys.push(KeyRef {
+                    from_arena: false,
+                    start: key_node.start,
+                    end: key_node.end,
+                    key_offset: key_off,
+                    val_idx,
+                });
+            } else {
+                let raw = &input[key_node.start..key_node.end];
+                match unescape_string(raw) {
+                    Ok(unesc) => {
+                        let a_start = arena.len();
+                        arena.extend_from_slice(unesc.as_slice());
+                        let a_end = arena.len();
+                        keys.push(KeyRef {
+                            from_arena: true,
+                            start: a_start,
+                            end: a_end,
+                            key_offset: key_off,
+                            val_idx,
+                        });
+                    }
+                    Err(_) => {
+                        keys.push(KeyRef {
+                            from_arena: false,
+                            start: key_node.start,
+                            end: key_node.end,
+                            key_offset: key_off,
+                            val_idx,
+                        });
+                    }
+                }
+            }
+        }
+        let next = next_sibling_idx(nodes, val_idx);
+        if next <= child {
+            break;
+        }
+        child = next;
+    }
+}
+
+#[total]
+fn merge_key_runs(
+    input: &[u8],
+    arena: &[u8],
+    src: &[KeyRef],
+    dst: &mut Vec<KeyRef>,
+    lo: usize,
+    mid: usize,
+    hi: usize,
+)
+    ensures len_eq { length dst.new ≡ length dst.old }
+{
+    let n = src.len();
+    if dst.len() != n || lo > mid || mid > hi || hi > n {
+        return;
+    }
+    let mut i = lo;
+    let mut j = mid;
+    let mut k = lo;
+    while k < hi {
+        if i < mid {
+            if j >= hi || cmp_key_ref(input, arena, src[i], input, arena, src[j]) <= 0 {
+                dst[k] = src[i];
+                i += 1;
+            } else {
+                dst[k] = src[j];
+                j += 1;
+            }
+        } else if j < hi {
+            dst[k] = src[j];
+            j += 1;
+        } else {
+            break;
+        }
+        k += 1;
+    }
+}
+
+#[total]
+fn mergesort_pass(
+    input: &[u8],
+    arena: &[u8],
+    keys: &mut Vec<KeyRef>,
+    scratch: &mut Vec<KeyRef>,
+    width: usize,
+)
+    requires valid {
+        (1 ≤ width) × (length keys.old ≡ length scratch.old)
+    }
+    ensures len_eq {
+        (length keys.new ≡ length keys.old) × (length scratch.new ≡ length scratch.old)
+    }
+{
+    let n = keys.len();
+    let mut lo: usize = 0;
+    while lo < n {
+        let mid = if n - lo < width { n } else { lo + width };
+        let hi = if n - mid < width { n } else { mid + width };
+        merge_key_runs(input, arena, keys.as_slice(), scratch, lo, mid, hi);
+        lo = hi;
+    }
+    let mut cp: usize = 0;
+    while cp < n {
+        keys[cp] = scratch[cp];
+        cp += 1;
+    }
+}
+
+/// Stable bottom-up iterative mergesort of `keys` by lexicographic unescaped UTF-8 key order.
+#[total]
+pub(crate) fn sort_key_refs(input: &[u8], arena: &[u8], keys: &mut Vec<KeyRef>) {
+    let n = keys.len();
+    if n <= 1 {
+        return;
+    }
+    let mut scratch: Vec<KeyRef> = Vec::with_capacity(n);
+    let mut init_i: usize = 0;
+    while init_i < n {
+        scratch.push(keys[init_i]);
+        init_i += 1;
+    }
+    let mut width: usize = 1;
+    while width < n {
+        mergesort_pass(input, arena, keys, &mut scratch, width);
+        match width.checked_mul(2) {
+            Some(next_w) => {
+                width = next_w;
+            }
+            None => {
+                break;
+            }
+        }
+    }
+}
+
+/// Deduplicates a stably sorted key list using last-occurrence-wins semantics.
+#[total]
+pub(crate) fn dedup_sorted_keys_last_wins(
+    input: &[u8],
+    arena: &[u8],
+    keys: &[KeyRef],
+) -> Vec<KeyRef> {
+    let n = keys.len();
+    let mut out: Vec<KeyRef> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n {
+        if i + 1 < n && cmp_key_ref(input, arena, keys[i], input, arena, keys[i + 1]) == 0 {
+            // Skip earlier occurrence; keep the final occurrence in document order.
+        } else {
+            out.push(keys[i]);
+        }
+        i += 1;
+    }
+    out
+}

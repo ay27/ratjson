@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /** Packed library version: 0x00MMmm (major.minor). */
-#define RATJSON_VERSION 0x000100u
+#define RATJSON_VERSION 0x000300u
 
 /** Tape node tag constants. */
 #define RATJSON_TAG_NULL         0u
@@ -43,6 +43,15 @@ extern "C" {
 #define RATJSON_ERR_INVALID_POINTER   12u
 #define RATJSON_ERR_NULL_POINTER      13u
 #define RATJSON_ERR_NOT_FOUND         14u
+#define RATJSON_ERR_DUPLICATE_KEY     15u
+
+/** Option flag constants for `ratjson_*_with_options`. */
+#define RATJSON_OPT_REJECT_DUPLICATE_KEYS 1u
+
+/** Structural diff entry kind constants. */
+#define RATJSON_DIFF_ADDED   1u
+#define RATJSON_DIFF_REMOVED 2u
+#define RATJSON_DIFF_CHANGED 3u
 
 /**
  * Flat JSON tape node matching `json_core::TapeNode` layout (32 bytes on 64-bit targets).
@@ -70,7 +79,7 @@ typedef struct RatJsonDoc RatJsonDoc;
 /** Opaque handle owning a heap-allocated byte buffer returned by the library. */
 typedef struct RatJsonBuf RatJsonBuf;
 
-/** Returns `RATJSON_VERSION` (0x000100). */
+/** Returns `RATJSON_VERSION` (0x000300). */
 uint32_t ratjson_version(void);
 
 /**
@@ -161,6 +170,98 @@ size_t ratjson_buf_len(const RatJsonBuf *buf);
 
 /** Frees a buffer handle. Passing NULL is a safe no-op. */
 void ratjson_buf_free(RatJsonBuf *buf);
+
+/**
+ * Validates RFC 8259 JSON with explicit depth/node limits and option flags.
+ *
+ * Passing `max_depth == 0` uses the library default max depth (`1024`).
+ * Passing `max_nodes == 0` uses the library default max nodes (`67108864`).
+ * `flags` is a bitmask of `RATJSON_OPT_*` (unknown bits are ignored).
+ * On error, writes the offending byte offset to `*out_err_offset` if non-NULL.
+ */
+uint32_t ratjson_validate_with_options(
+    const uint8_t *data,
+    size_t len,
+    size_t max_depth,
+    size_t max_nodes,
+    uint32_t flags,
+    size_t *out_err_offset
+);
+
+/**
+ * Parses RFC 8259 JSON into a flat tape handle with explicit depth/node limits and option flags.
+ *
+ * Passing `max_depth == 0` uses the library default max depth (`1024`).
+ * Passing `max_nodes == 0` uses the library default max nodes (`67108864`).
+ * `flags` is a bitmask of `RATJSON_OPT_*` (unknown bits are ignored).
+ * The caller retains ownership of `data` and must keep it alive (unchanged) while using the
+ * returned document. Free with `ratjson_doc_free`. Returns NULL on error and writes error details
+ * to `out_err_code` / `out_err_offset` if non-NULL.
+ */
+RatJsonDoc *ratjson_parse_with_options(
+    const uint8_t *data,
+    size_t len,
+    size_t max_depth,
+    size_t max_nodes,
+    uint32_t flags,
+    uint32_t *out_err_code,
+    size_t *out_err_offset
+);
+
+/**
+ * Resolves `count` RFC 6901 JSON Pointers against `doc` and `data` in a single call.
+ *
+ * If `doc` is NULL, returns `RATJSON_ERR_NULL_POINTER`.
+ * If `count == 0`, returns `RATJSON_ERR_OK` without dereferencing array arguments.
+ * When `count > 0`, `ptrs`, `ptr_lens`, `out_indices`, `out_codes` must all be non-NULL.
+ * Per entry: `ptr_lens[i] == 0` selects root (`""`); `ptr_lens[i] > 0 && ptrs[i] == NULL`
+ * records `RATJSON_ERR_NULL_POINTER` in `out_codes[i]`. Returns `RATJSON_ERR_OK` when the batch
+ * itself completes; inspect `out_codes[i]` for per-pointer results.
+ */
+uint32_t ratjson_query_many(
+    const RatJsonDoc *doc,
+    const uint8_t *data,
+    size_t len,
+    const uint8_t *const *ptrs,
+    const size_t *ptr_lens,
+    size_t count,
+    size_t *out_indices,
+    uint32_t *out_codes
+);
+
+/**
+ * Computes the structural JSON diff between `a` and `b`.
+ *
+ * Always initializes `*out_is_equal = 0` and `*out_json_buf = NULL` when non-NULL.
+ * If either `a` or `b` fails to parse, returns that parse error code.
+ * On success, sets `*out_is_equal = 1` when structurally equal (else `0`), writes the compact
+ * diff JSON array (`[]` or `[{"op":"add"|"remove"|"replace","path":"..."}]`) to `*out_json_buf`,
+ * and returns `RATJSON_ERR_OK`. Free `*out_json_buf` with `ratjson_buf_free`.
+ */
+uint32_t ratjson_diff(
+    const uint8_t *a,
+    size_t a_len,
+    const uint8_t *b,
+    size_t b_len,
+    uint32_t *out_is_equal,
+    RatJsonBuf **out_json_buf
+);
+
+/**
+ * Parses a strict RFC 8259 signed 64-bit integer from `raw` (`-0` yields `0`).
+ *
+ * Always initializes `*out_val = 0` when non-NULL. Returns `RATJSON_ERR_OK`,
+ * `RATJSON_ERR_NULL_POINTER`, or `RATJSON_ERR_INVALID_NUMBER`.
+ */
+uint32_t ratjson_parse_i64(const uint8_t *raw, size_t raw_len, int64_t *out_val);
+
+/**
+ * Parses a strict RFC 8259 finite IEEE-754 binary64 float from `raw` (preserving `-0.0`).
+ *
+ * Always initializes `*out_val = 0.0` when non-NULL. Returns `RATJSON_ERR_OK`,
+ * `RATJSON_ERR_NULL_POINTER`, or `RATJSON_ERR_INVALID_NUMBER` (including overflow to infinity).
+ */
+uint32_t ratjson_parse_f64(const uint8_t *raw, size_t raw_len, double *out_val);
 
 #ifdef __cplusplus
 }

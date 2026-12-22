@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
-pub const VERSION: u32 = 0x000100;
+pub const VERSION: u32 = 0x000300;
 
 pub const TAG_NULL: u8 = 0;
 pub const TAG_FALSE: u8 = 1;
@@ -41,6 +41,33 @@ pub const ERR_NODE_LIMIT: u32 = 11;
 pub const ERR_INVALID_POINTER: u32 = 12;
 pub const ERR_NULL_POINTER: u32 = 13;
 pub const ERR_NOT_FOUND: u32 = 14;
+pub const ERR_DUPLICATE_KEY: u32 = 15;
+
+pub const OPT_REJECT_DUPLICATE_KEYS: u32 = 1;
+
+pub const DIFF_ADDED: u8 = 1;
+pub const DIFF_REMOVED: u8 = 2;
+pub const DIFF_CHANGED: u8 = 3;
+
+/// Options for `Library::validate_with_options` and `Library::parse_with_options`.
+///
+/// A `max_depth` or `max_nodes` value of `0` selects the library default limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParseOptions {
+    pub max_depth: usize,
+    pub max_nodes: usize,
+    pub reject_duplicate_keys: bool,
+}
+
+impl ParseOptions {
+    pub fn flags(self) -> u32 {
+        if self.reject_duplicate_keys {
+            OPT_REJECT_DUPLICATE_KEYS
+        } else {
+            0
+        }
+    }
+}
 
 const RTLD_NOW: c_int = 2;
 
@@ -136,6 +163,7 @@ pub fn error_message(code: u32) -> &'static str {
         ERR_INVALID_POINTER => "invalid JSON pointer",
         ERR_NULL_POINTER => "null pointer with non-zero length",
         ERR_NOT_FOUND => "JSON pointer target not found",
+        ERR_DUPLICATE_KEY => "duplicate key in object",
         _ => "unknown error",
     }
 }
@@ -167,6 +195,37 @@ type FnFormat = unsafe extern "C" fn(
 type FnBufPtr = unsafe extern "C" fn(*const RatJsonBuf) -> *const u8;
 type FnBufLen = unsafe extern "C" fn(*const RatJsonBuf) -> usize;
 type FnBufFree = unsafe extern "C" fn(*mut RatJsonBuf);
+type FnValidateWithOptions =
+    unsafe extern "C" fn(*const u8, usize, usize, usize, u32, *mut usize) -> u32;
+type FnParseWithOptions = unsafe extern "C" fn(
+    *const u8,
+    usize,
+    usize,
+    usize,
+    u32,
+    *mut u32,
+    *mut usize,
+) -> *mut RatJsonDoc;
+type FnQueryMany = unsafe extern "C" fn(
+    *const RatJsonDoc,
+    *const u8,
+    usize,
+    *const *const u8,
+    *const usize,
+    usize,
+    *mut usize,
+    *mut u32,
+) -> u32;
+type FnDiff = unsafe extern "C" fn(
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    *mut u32,
+    *mut *mut RatJsonBuf,
+) -> u32;
+type FnParseI64 = unsafe extern "C" fn(*const u8, usize, *mut i64) -> u32;
+type FnParseF64 = unsafe extern "C" fn(*const u8, usize, *mut f64) -> u32;
 
 struct DlHandle(*mut c_void);
 
@@ -198,6 +257,12 @@ struct LibInner {
     buf_ptr: FnBufPtr,
     buf_len: FnBufLen,
     buf_free: FnBufFree,
+    validate_with_options: FnValidateWithOptions,
+    parse_with_options: FnParseWithOptions,
+    query_many: FnQueryMany,
+    diff: FnDiff,
+    parse_i64: FnParseI64,
+    parse_f64: FnParseF64,
 }
 
 // SAFETY: `LibInner` owns an immutable dynamic library handle and function pointers
@@ -301,6 +366,12 @@ impl Library {
                 buf_ptr: load_symbol(handle.0, c"ratjson_buf_ptr")?,
                 buf_len: load_symbol(handle.0, c"ratjson_buf_len")?,
                 buf_free: load_symbol(handle.0, c"ratjson_buf_free")?,
+                validate_with_options: load_symbol(handle.0, c"ratjson_validate_with_options")?,
+                parse_with_options: load_symbol(handle.0, c"ratjson_parse_with_options")?,
+                query_many: load_symbol(handle.0, c"ratjson_query_many")?,
+                diff: load_symbol(handle.0, c"ratjson_diff")?,
+                parse_i64: load_symbol(handle.0, c"ratjson_parse_i64")?,
+                parse_f64: load_symbol(handle.0, c"ratjson_parse_f64")?,
                 _handle: handle,
             }
         };
@@ -342,7 +413,7 @@ impl Library {
         )))
     }
 
-    /// Return the packed ABI version (`0x000100`).
+    /// Return the packed ABI version (`0x000300`).
     pub fn version(&self) -> u32 {
         // SAFETY: `ratjson_version` takes no arguments and has no preconditions.
         unsafe { (self.inner.version)() }
@@ -362,13 +433,36 @@ impl Library {
         }
     }
 
-    /// Parse UTF-8 RFC 8259 JSON into a zero-copy `Document` borrowing `data`.
-    pub fn parse<'a>(&self, data: &'a [u8]) -> Result<Document<'a>, RatJsonError> {
+    /// Validate UTF-8 RFC 8259 JSON with explicit depth, node, and duplicate-key options.
+    pub fn validate_with_options(&self, data: &[u8], opts: ParseOptions) -> Result<(), RatJsonError> {
         let (ptr, len) = ptr_len(data);
-        let mut err_code: u32 = 0;
         let mut err_offset: usize = 0;
-        // SAFETY: `ptr`/`len` match `data`; out-pointers are valid writable locals.
-        let raw_doc = unsafe { (self.inner.parse)(ptr, len, &mut err_code, &mut err_offset) };
+        // SAFETY: `ptr` is valid for `len` bytes (or null when `len == 0`), and
+        // `err_offset` is a valid writable pointer.
+        let code = unsafe {
+            (self.inner.validate_with_options)(
+                ptr,
+                len,
+                opts.max_depth,
+                opts.max_nodes,
+                opts.flags(),
+                &mut err_offset,
+            )
+        };
+        if code == ERR_OK {
+            Ok(())
+        } else {
+            Err(RatJsonError::from_code(code, err_offset))
+        }
+    }
+
+    fn document_from_raw<'a>(
+        &self,
+        raw_doc: *mut RatJsonDoc,
+        data: &'a [u8],
+        err_code: u32,
+        err_offset: usize,
+    ) -> Result<Document<'a>, RatJsonError> {
         let Some(doc) = NonNull::new(raw_doc) else {
             let code = if err_code == ERR_OK {
                 ERR_UNEXPECTED_EOF
@@ -377,7 +471,7 @@ impl Library {
             };
             return Err(RatJsonError::from_code(code, err_offset));
         };
-        // SAFETY: `doc` is a valid live handle returned by `ratjson_parse`.
+        // SAFETY: `doc` is a valid live handle returned by `ratjson_parse*`.
         let (node_count, max_depth, nodes_ptr) = unsafe {
             (
                 (self.inner.doc_node_count)(doc.as_ptr()),
@@ -395,9 +489,94 @@ impl Library {
         })
     }
 
+    /// Parse UTF-8 RFC 8259 JSON into a zero-copy `Document` borrowing `data`.
+    pub fn parse<'a>(&self, data: &'a [u8]) -> Result<Document<'a>, RatJsonError> {
+        let (ptr, len) = ptr_len(data);
+        let mut err_code: u32 = 0;
+        let mut err_offset: usize = 0;
+        // SAFETY: `ptr`/`len` match `data`; out-pointers are valid writable locals.
+        let raw_doc = unsafe { (self.inner.parse)(ptr, len, &mut err_code, &mut err_offset) };
+        self.document_from_raw(raw_doc, data, err_code, err_offset)
+    }
+
+    /// Parse UTF-8 RFC 8259 JSON with explicit depth, node, and duplicate-key options.
+    pub fn parse_with_options<'a>(
+        &self,
+        data: &'a [u8],
+        opts: ParseOptions,
+    ) -> Result<Document<'a>, RatJsonError> {
+        let (ptr, len) = ptr_len(data);
+        let mut err_code: u32 = 0;
+        let mut err_offset: usize = 0;
+        // SAFETY: `ptr`/`len` match `data`; out-pointers are valid writable locals.
+        let raw_doc = unsafe {
+            (self.inner.parse_with_options)(
+                ptr,
+                len,
+                opts.max_depth,
+                opts.max_nodes,
+                opts.flags(),
+                &mut err_code,
+                &mut err_offset,
+            )
+        };
+        self.document_from_raw(raw_doc, data, err_code, err_offset)
+    }
+
     /// Unescape JSON string interior bytes (excluding surrounding quotes).
     pub fn unescape(&self, raw: &[u8]) -> Result<OwnedBuf, RatJsonError> {
         unescape_with(&self.inner, raw)
+    }
+
+    /// Compute structural JSON diff between `a` and `b`.
+    ///
+    /// Returns `(is_equal, json_buf)` where `json_buf` contains the compact JSON array
+    /// `[{"op":"add"|"remove"|"replace","path":"..."}]`.
+    pub fn diff(&self, a: &[u8], b: &[u8]) -> Result<(bool, OwnedBuf), RatJsonError> {
+        let (a_ptr, a_len) = ptr_len(a);
+        let (b_ptr, b_len) = ptr_len(b);
+        let mut is_equal: u32 = 0;
+        let mut out_buf: *mut RatJsonBuf = std::ptr::null_mut();
+        // SAFETY: `a_ptr`/`a_len` and `b_ptr`/`b_len` match slices; out-pointers are writable locals.
+        let code = unsafe {
+            (self.inner.diff)(a_ptr, a_len, b_ptr, b_len, &mut is_equal, &mut out_buf)
+        };
+        if code != ERR_OK {
+            if !out_buf.is_null() {
+                unsafe {
+                    (self.inner.buf_free)(out_buf);
+                }
+            }
+            return Err(RatJsonError::from_code(code, 0));
+        }
+        let buf = OwnedBuf::from_raw(Arc::clone(&self.inner), out_buf)?;
+        Ok((is_equal != 0, buf))
+    }
+
+    /// Parse a JSON integer token into a signed 64-bit integer.
+    pub fn parse_i64(&self, raw: &[u8]) -> Result<i64, RatJsonError> {
+        let (ptr, len) = ptr_len(raw);
+        let mut out_val: i64 = 0;
+        // SAFETY: `ptr`/`len` match `raw`, and `out_val` is a valid writable local.
+        let code = unsafe { (self.inner.parse_i64)(ptr, len, &mut out_val) };
+        if code == ERR_OK {
+            Ok(out_val)
+        } else {
+            Err(RatJsonError::from_code(code, 0))
+        }
+    }
+
+    /// Parse a JSON number token into an IEEE 754 `f64`.
+    pub fn parse_f64(&self, raw: &[u8]) -> Result<f64, RatJsonError> {
+        let (ptr, len) = ptr_len(raw);
+        let mut out_val: f64 = 0.0;
+        // SAFETY: `ptr`/`len` match `raw`, and `out_val` is a valid writable local.
+        let code = unsafe { (self.inner.parse_f64)(ptr, len, &mut out_val) };
+        if code == ERR_OK {
+            Ok(out_val)
+        } else {
+            Err(RatJsonError::from_code(code, 0))
+        }
     }
 }
 
@@ -495,6 +674,59 @@ impl<'a> Document<'a> {
             doc: self,
             idx: out_idx,
         })
+    }
+
+    /// Query multiple RFC 6901 JSON Pointers in a single FFI call.
+    pub fn query_many<'doc>(
+        &'doc self,
+        pointers: &[&str],
+    ) -> Result<Vec<Result<NodeRef<'doc, 'a>, RatJsonError>>, RatJsonError> {
+        let count = pointers.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let (data_ptr, data_len) = ptr_len(self.data);
+        let mut ptrs: Vec<*const u8> = Vec::with_capacity(count);
+        let mut lens: Vec<usize> = Vec::with_capacity(count);
+        for p in pointers {
+            let (ptr, len) = ptr_len(p.as_bytes());
+            ptrs.push(ptr);
+            lens.push(len);
+        }
+        let mut out_indices = vec![0usize; count];
+        let mut out_codes = vec![0u32; count];
+        // SAFETY: `self.doc` is live; `data`, `ptrs`, `lens`, `out_indices`, and `out_codes`
+        // all match their lengths and remain alive for the duration of the call.
+        let code = unsafe {
+            (self.lib.query_many)(
+                self.doc.as_ptr(),
+                data_ptr,
+                data_len,
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+                count,
+                out_indices.as_mut_ptr(),
+                out_codes.as_mut_ptr(),
+            )
+        };
+        if code != ERR_OK {
+            return Err(RatJsonError::from_code(code, 0));
+        }
+        let mut results = Vec::with_capacity(count);
+        for i in 0..count {
+            let entry_code = out_codes[i];
+            if entry_code == ERR_OK {
+                let idx = out_indices[i];
+                if idx >= self.node_count {
+                    results.push(Err(RatJsonError::from_code(ERR_NOT_FOUND, idx)));
+                } else {
+                    results.push(Ok(NodeRef { doc: self, idx }));
+                }
+            } else {
+                results.push(Err(RatJsonError::from_code(entry_code, 0)));
+            }
+        }
+        Ok(results)
     }
 
     /// Format the subtree at `node_idx` (`indent == 0` for compact JSON).
@@ -686,7 +918,7 @@ impl<'doc, 'data> Iterator for ObjectEntries<'doc, 'data> {
     }
 }
 
-/// Owned byte buffer returned by `ratjson_unescape` or `ratjson_format`.
+/// Owned byte buffer returned by `ratjson_unescape`, `ratjson_format`, or `ratjson_diff`.
 pub struct OwnedBuf {
     lib: Arc<LibInner>,
     buf: NonNull<RatJsonBuf>,

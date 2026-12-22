@@ -1,16 +1,19 @@
 //! Unit tests for RFC 8259 validation, parsing, UTF-8/surrogates, SWAR, queries, and formatting.
 
 use crate::types::{
-    DEFAULT_MAX_DEPTH, ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_INVALID_ESCAPE, ERR_INVALID_LITERAL,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, DIFF_ADDED, DIFF_CHANGED, DIFF_REMOVED, DiffEntry,
+    ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_DUPLICATE_KEY, ERR_INVALID_ESCAPE, ERR_INVALID_LITERAL,
     ERR_INVALID_NUMBER, ERR_INVALID_POINTER, ERR_INVALID_SURROGATE, ERR_INVALID_UTF8,
     ERR_NODE_LIMIT, ERR_NOT_FOUND, ERR_TRAILING_DATA, ERR_UNEXPECTED_BYTE, ERR_UNEXPECTED_EOF,
-    FLAG_HAS_ESCAPE, FLAG_IS_FLOAT, ParseLimits, TAG_FALSE, TAG_KEY, TAG_NULL, TAG_NUMBER,
-    TAG_OBJECT_END, TAG_OBJECT_START, TAG_STRING, TAG_TRUE, Tape,
+    FLAG_HAS_ESCAPE, FLAG_IS_FLOAT, OPT_REJECT_DUPLICATE_KEYS, ParseLimits, ParseOptions,
+    TAG_FALSE, TAG_KEY, TAG_NULL, TAG_NUMBER, TAG_OBJECT_END, TAG_OBJECT_START, TAG_STRING,
+    TAG_TRUE, Tape,
 };
 use crate::{
-    error_message, format_compact, format_node_compact, format_pretty, parse, parse_f64, parse_i64,
-    parse_u64, parse_with_limits, query_path, query_pointer, tape_stats, unescape_string, validate,
-    validate_with_limits,
+    diff_tapes, error_message, format_compact, format_diff_json, format_node_compact,
+    format_pretty, parse, parse_f64, parse_i64, parse_u64, parse_with_limits, parse_with_options,
+    query_many, query_path, query_pointer, tape_stats, unescape_string, validate,
+    validate_jsonl_line, validate_with_limits, validate_with_options,
 };
 
 fn eq_slice(a: &[u8], b: &[u8]) -> bool {
@@ -728,4 +731,349 @@ fn parse_f64_overflow_and_syntax_rejections() {
     assert_f64_err(b"-Infinity");
     assert_f64_err(b"123 ");
     assert_f64_err(b" 123");
+}
+
+// ---- Wave 3 tests: ParseOptions / duplicate keys, JSONL, query_many, structural diff ----
+
+fn strict_opts() -> ParseOptions {
+    ParseOptions {
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_nodes: DEFAULT_MAX_NODES,
+        reject_duplicate_keys: true,
+    }
+}
+
+fn push_usize_dec(out: &mut Vec<u8>, val: usize) {
+    if val == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut digits: [u8; 20] = [0; 20];
+    let mut n: usize = 0;
+    let mut v = val;
+    while v > 0 && n < 20 {
+        digits[n] = b'0' + ((v % 10) as u8);
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        if n < 20 {
+            out.push(digits[n]);
+        }
+    }
+}
+
+fn assert_dup_err_at(input: &[u8], expected_offset: usize) {
+    let opts = strict_opts();
+    match validate_with_options(input, opts) {
+        Ok(()) => panic!(),
+        Err(e) => {
+            assert!(e.code == ERR_DUPLICATE_KEY);
+            assert!(e.offset == expected_offset);
+        }
+    }
+    match parse_with_options(input, opts) {
+        Ok(_) => panic!(),
+        Err(e) => {
+            assert!(e.code == ERR_DUPLICATE_KEY);
+            assert!(e.offset == expected_offset);
+        }
+    }
+}
+
+fn assert_jsonl_ok(line: &[u8], opts: ParseOptions, expected: bool) {
+    match validate_jsonl_line(line, opts) {
+        Ok(v) => assert!(v == expected),
+        Err(_) => panic!(),
+    }
+}
+
+#[test]
+fn wave3_constants_and_error_message() {
+    assert!(ERR_DUPLICATE_KEY == 15);
+    assert!(OPT_REJECT_DUPLICATE_KEYS == 1);
+    assert!(DIFF_ADDED == 1);
+    assert!(DIFF_REMOVED == 2);
+    assert!(DIFF_CHANGED == 3);
+    assert!(eq_slice(
+        error_message(ERR_DUPLICATE_KEY).as_bytes(),
+        b"duplicate key in object"
+    ));
+    let def = ParseOptions::default_options();
+    assert!(def.max_depth == DEFAULT_MAX_DEPTH);
+    assert!(def.max_nodes == DEFAULT_MAX_NODES);
+    assert!(!def.reject_duplicate_keys);
+}
+
+#[test]
+fn duplicate_key_rejection_basic_escaped_and_nested() {
+    let lax = ParseOptions::default_options();
+    let strict = strict_opts();
+
+    // Direct duplicate: accepted when lax, rejected at second key's opening quote when strict
+    let dup_direct = b"{\"a\":1,\"a\":2}";
+    assert!(validate_with_options(dup_direct, lax).is_ok());
+    assert!(parse_with_options(dup_direct, lax).is_ok());
+    assert_dup_err_at(dup_direct, 7);
+
+    // Escaped duplicate: "a" vs "\u0061" and reverse order
+    let dup_esc1 = b"{\"a\":1,\"\\u0061\":2}";
+    assert!(validate_with_options(dup_esc1, lax).is_ok());
+    assert_dup_err_at(dup_esc1, 7);
+
+    let dup_esc2 = b"{\"\\u0061\":1,\"a\":2}";
+    assert_dup_err_at(dup_esc2, 12);
+
+    // Surrogate pair vs literal 4-byte UTF-8 emoji (U+1F600 = F0 9F 98 80)
+    let mut emoji_dup: Vec<u8> = Vec::new();
+    emoji_dup.extend_from_slice(b"{\"");
+    emoji_dup.push(0xF0);
+    emoji_dup.push(0x9F);
+    emoji_dup.push(0x98);
+    emoji_dup.push(0x80);
+    emoji_dup.extend_from_slice(b"\":1,");
+    let expected_emoji_off = emoji_dup.len();
+    emoji_dup.extend_from_slice(b"\"\\uD83D\\uDE00\":2}");
+    assert!(validate_with_options(emoji_dup.as_slice(), lax).is_ok());
+    assert_dup_err_at(emoji_dup.as_slice(), expected_emoji_off);
+
+    // Empty string key duplicates
+    assert_dup_err_at(b"{\"\":1,\"\":2}", 6);
+
+    // Multiple duplicates in one object: reports earliest duplicate in document order
+    assert_dup_err_at(b"{\"b\":1,\"a\":2,\"b\":3,\"a\":4}", 13);
+
+    // Nested duplicate earlier than outer duplicate reports inner duplicate offset
+    assert_dup_err_at(b"{\"a\":{\"x\":1,\"x\":2},\"a\":3}", 12);
+
+    // Same key in distinct nested objects or array-of-objects is ALLOWED
+    let nested_ok = b"{\"a\":{\"a\":1,\"b\":{\"a\":2}},\"c\":[{\"a\":3},{\"a\":4}]}";
+    assert!(validate_with_options(nested_ok, strict).is_ok());
+    assert!(parse_with_options(nested_ok, strict).is_ok());
+
+    // Limits respected alongside reject_duplicate_keys
+    let tight = ParseOptions {
+        max_depth: 1,
+        max_nodes: DEFAULT_MAX_NODES,
+        reject_duplicate_keys: true,
+    };
+    assert_err_code(validate_with_options(b"{\"a\":{\"b\":1}}", tight), ERR_DEPTH_LIMIT);
+}
+
+#[test]
+fn duplicate_key_large_object_o_k_log_k() {
+    let strict = strict_opts();
+    // 150 unique keys in reverse-ish order to exercise O(k log k) mergesort
+    let mut unique_obj: Vec<u8> = Vec::new();
+    unique_obj.push(b'{');
+    let mut i: usize = 0;
+    while i < 150 {
+        if i > 0 {
+            unique_obj.push(b',');
+        }
+        let k = (i * 37) % 150;
+        unique_obj.extend_from_slice(b"\"key_");
+        push_usize_dec(&mut unique_obj, k);
+        unique_obj.extend_from_slice(b"\":");
+        push_usize_dec(&mut unique_obj, i);
+        i += 1;
+    }
+    let dup_off = unique_obj.len() + 1; // offset of ',' + 1 -> opening '"' of appended dup
+    let mut dup_obj: Vec<u8> = Vec::new();
+    dup_obj.extend_from_slice(unique_obj.as_slice());
+    unique_obj.push(b'}');
+
+    assert!(validate_with_options(unique_obj.as_slice(), strict).is_ok());
+    assert!(parse_with_options(unique_obj.as_slice(), strict).is_ok());
+
+    // Append duplicate of key_42 at end
+    dup_obj.extend_from_slice(b",\"key_42\":999}");
+    assert_dup_err_at(dup_obj.as_slice(), dup_off);
+}
+
+#[test]
+fn validate_jsonl_line_cases() {
+    let lax = ParseOptions::default_options();
+    let strict = strict_opts();
+
+    // Empty and whitespace-only lines return Ok(false)
+    assert_jsonl_ok(b"", lax, false);
+    assert_jsonl_ok(b"\n", lax, false);
+    assert_jsonl_ok(b"\r\n", lax, false);
+    assert_jsonl_ok(b"   \t \r\n", lax, false);
+
+    // Valid lines return Ok(true)
+    assert_jsonl_ok(b"{\"id\":1}\n", lax, true);
+    assert_jsonl_ok(b"  [1,2,3]  \r\n", lax, true);
+    assert_jsonl_ok(b"\"hello\"\r\n", strict, true);
+
+    // Error offset is relative to the original line (preserving leading whitespace)
+    match validate_jsonl_line(b"  bad\r\n", lax) {
+        Ok(_) => panic!(),
+        Err(e) => {
+            assert!(e.code == ERR_UNEXPECTED_BYTE);
+            assert!(e.offset == 2);
+        }
+    }
+    // Unterminated string before CRLF reports EOF at opening quote, not control char
+    match validate_jsonl_line(b" \"unterminated\r\n", lax) {
+        Ok(_) => panic!(),
+        Err(e) => {
+            assert!(e.code == ERR_UNEXPECTED_EOF);
+            assert!(e.offset == 1);
+        }
+    }
+    // Strict duplicate key inside JSONL line preserves offset
+    match validate_jsonl_line(b"  {\"a\":1,\"\\u0061\":2}\r\n", strict) {
+        Ok(_) => panic!(),
+        Err(e) => {
+            assert!(e.code == ERR_DUPLICATE_KEY);
+            assert!(e.offset == 9);
+        }
+    }
+}
+
+#[test]
+fn query_many_hit_miss_invalid_and_empty() {
+    let src = b"{\"a\":10,\"b\":[true,\"hi\"],\"x/y\":{\"m~n\":42}}";
+    let tape = must_parse(src);
+
+    // Empty pointer list
+    let empty_ptrs: [&[u8]; 0] = [];
+    let empty_res = query_many(src, &tape, &empty_ptrs);
+    assert!(empty_res.is_empty());
+
+    // Mixed hit, escaped RFC 6901 hit, root, miss, invalid pointer
+    let ptrs: [&[u8]; 6] = [
+        b"",
+        b"/a",
+        b"/b/1",
+        b"/x~1y/m~0n",
+        b"/missing",
+        b"no_leading_slash",
+    ];
+    let res = query_many(src, &tape, &ptrs);
+    assert!(res.len() == 6);
+
+    match res[0] {
+        Ok(idx) => assert!(idx == 0),
+        Err(_) => panic!(),
+    }
+    match res[1] {
+        Ok(idx) => assert!(eq_slice(format_node_compact(src, &tape, idx).as_slice(), b"10")),
+        Err(_) => panic!(),
+    }
+    match res[2] {
+        Ok(idx) => assert!(eq_slice(format_node_compact(src, &tape, idx).as_slice(), b"\"hi\"")),
+        Err(_) => panic!(),
+    }
+    match res[3] {
+        Ok(idx) => assert!(eq_slice(format_node_compact(src, &tape, idx).as_slice(), b"42")),
+        Err(_) => panic!(),
+    }
+    match res[4] {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_NOT_FOUND),
+    }
+    match res[5] {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_INVALID_POINTER),
+    }
+}
+
+fn assert_diff_equal(a: &[u8], b: &[u8]) {
+    let ta = must_parse(a);
+    let tb = must_parse(b);
+    let diffs = diff_tapes(a, &ta, b, &tb);
+    assert!(diffs.is_empty());
+    let json = format_diff_json(diffs.as_slice());
+    assert!(eq_slice(json.as_slice(), b"[]"));
+}
+
+#[test]
+fn diff_tapes_structural_equality_cases() {
+    // Reordered keys, whitespace, escaped string & key equality
+    assert_diff_equal(
+        b"{\"b\": \"a\", \"a\": [1, true, null, {\"y\": 2, \"x\": 3}]}",
+        b"{\n  \"\\u0061\": [1.0, true, null, {\"x\": 3.00, \"y\": 2e0}],\n  \"b\": \"\\u0061\"\n}",
+    );
+
+    // Numeric equivalences: -0 vs 0, -0.0 vs 0.0, 1.0 vs 1.00, 1 vs 1.0, 1e400 vs 1e400
+    assert_diff_equal(b"[-0, -0.0, 1.0, 1, 1e2, 1e400]", b"[0, 0.0, 1.00, 1.0, 100, 1e400]");
+
+    // Lax duplicate keys resolve with last-wins semantics
+    assert_diff_equal(b"{\"a\":1,\"a\":2}", b"{\"a\":2}");
+}
+
+#[test]
+fn diff_tapes_nested_mutations_and_escaping() {
+    // Precision boundaries that must NOT be considered equal
+    let n1_a = b"[9007199254740992, 9223372036854775807, 1e400, 1e308, true]";
+    let n1_b = b"[9007199254740993, 9223372036854775808, 1e401, 1e400, false]";
+    let tn1_a = must_parse(n1_a);
+    let tn1_b = must_parse(n1_b);
+    let d1 = diff_tapes(n1_a, &tn1_a, n1_b, &tn1_b);
+    assert!(d1.len() == 5);
+    assert!(eq_slice(
+        format_diff_json(d1.as_slice()).as_slice(),
+        b"[{\"op\":\"replace\",\"path\":\"/0\"},{\"op\":\"replace\",\"path\":\"/1\"},{\"op\":\"replace\",\"path\":\"/2\"},{\"op\":\"replace\",\"path\":\"/3\"},{\"op\":\"replace\",\"path\":\"/4\"}]"
+    ));
+
+    // Nested object + array add/remove/replace in deterministic sorted order
+    let a = b"{\"z\":1,\"arr\":[10,20,30],\"keep\":true,\"nested\":{\"old\":1,\"same\":2}}";
+    let b = b"{\"arr\":[10,25],\"keep\":true,\"nested\":{\"new\":3,\"same\":2},\"added\":9}";
+    let ta = must_parse(a);
+    let tb = must_parse(b);
+    let diffs = diff_tapes(a, &ta, b, &tb);
+    assert!(diffs.len() == 6);
+    assert!(diffs[0].kind == DIFF_ADDED && eq_slice(diffs[0].path.as_slice(), b"/added"));
+    assert!(diffs[1].kind == DIFF_CHANGED && eq_slice(diffs[1].path.as_slice(), b"/arr/1"));
+    assert!(diffs[2].kind == DIFF_REMOVED && eq_slice(diffs[2].path.as_slice(), b"/arr/2"));
+    assert!(diffs[3].kind == DIFF_ADDED && eq_slice(diffs[3].path.as_slice(), b"/nested/new"));
+    assert!(diffs[4].kind == DIFF_REMOVED && eq_slice(diffs[4].path.as_slice(), b"/nested/old"));
+    assert!(diffs[5].kind == DIFF_REMOVED && eq_slice(diffs[5].path.as_slice(), b"/z"));
+    let json = format_diff_json(diffs.as_slice());
+    assert!(validate(json.as_slice()).is_ok());
+    assert!(eq_slice(
+        json.as_slice(),
+        b"[{\"op\":\"add\",\"path\":\"/added\"},{\"op\":\"replace\",\"path\":\"/arr/1\"},{\"op\":\"remove\",\"path\":\"/arr/2\"},{\"op\":\"add\",\"path\":\"/nested/new\"},{\"op\":\"remove\",\"path\":\"/nested/old\"},{\"op\":\"remove\",\"path\":\"/z\"}]"
+    ));
+
+    // Array growth (DIFF_ADDED) and root type change (path == "")
+    let arr_a = b"[1]";
+    let arr_b = b"[1,2,3]";
+    let taa = must_parse(arr_a);
+    let tab = must_parse(arr_b);
+    let d_arr = diff_tapes(arr_a, &taa, arr_b, &tab);
+    assert!(d_arr.len() == 2);
+    assert!(d_arr[0].kind == DIFF_ADDED && eq_slice(d_arr[0].path.as_slice(), b"/1"));
+    assert!(d_arr[1].kind == DIFF_ADDED && eq_slice(d_arr[1].path.as_slice(), b"/2"));
+
+    let root_a = b"true";
+    let root_b = b"1";
+    let tra = must_parse(root_a);
+    let trb = must_parse(root_b);
+    let d_root: Vec<DiffEntry> = diff_tapes(root_a, &tra, root_b, &trb);
+    assert!(d_root.len() == 1);
+    assert!(d_root[0].kind == DIFF_CHANGED && d_root[0].path.is_empty());
+    assert!(eq_slice(
+        format_diff_json(d_root.as_slice()).as_slice(),
+        b"[{\"op\":\"replace\",\"path\":\"\"}]"
+    ));
+
+    // RFC 6901 (~0 / ~1) AND JSON string escaping (", \, \n, \u0000) in path
+    let esc_a = b"{\"a/b~c\":1,\"q\\\"\\\\\\n\\u0000\":1}";
+    let esc_b = b"{\"a/b~c\":2,\"q\\\"\\\\\\n\\u0000\":2}";
+    let tea = must_parse(esc_a);
+    let teb = must_parse(esc_b);
+    let d_esc = diff_tapes(esc_a, &tea, esc_b, &teb);
+    assert!(d_esc.len() == 2);
+    assert!(eq_slice(d_esc[0].path.as_slice(), b"/a~1b~0c"));
+    let esc_json = format_diff_json(d_esc.as_slice());
+    assert!(validate(esc_json.as_slice()).is_ok());
+    assert!(eq_slice(
+        esc_json.as_slice(),
+        b"[{\"op\":\"replace\",\"path\":\"/a~1b~0c\"},{\"op\":\"replace\",\"path\":\"/q\\\"\\\\\\n\\u0000\"}]"
+    ));
 }

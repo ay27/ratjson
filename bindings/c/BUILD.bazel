@@ -16,6 +16,7 @@ cc_binary(
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-Wpedantic",
     ],
     linkopts = ["-ldl"],
     deps = [":ratjson_header"],

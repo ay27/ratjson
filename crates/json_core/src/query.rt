@@ -7,7 +7,7 @@ use crate::types::{
 use crate::utf8::unescape_string;
 
 #[total]
-fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -58,7 +58,7 @@ fn parse_array_index(tok: &[u8]) -> Option<usize> {
 }
 
 #[total]
-fn next_sibling_idx(nodes: &[TapeNode], val_idx: usize) -> usize {
+pub(crate) fn next_sibling_idx(nodes: &[TapeNode], val_idx: usize) -> usize {
     let nlen = nodes.len();
     if val_idx >= nlen {
         return nlen;
@@ -311,4 +311,17 @@ pub fn query_path(input: &[u8], tape: &Tape, path: &[u8]) -> Result<usize, JsonE
         }
     }
     Ok(cur_idx)
+}
+
+/// Evaluates multiple RFC 6901 JSON Pointers in order against a single parsed `Tape`.
+#[total]
+pub fn query_many(input: &[u8], tape: &Tape, pointers: &[&[u8]]) -> Vec<Result<usize, JsonError>> {
+    let n = pointers.len();
+    let mut out: Vec<Result<usize, JsonError>> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n {
+        out.push(query_pointer(input, tape, pointers[i]));
+        i += 1;
+    }
+    out
 }

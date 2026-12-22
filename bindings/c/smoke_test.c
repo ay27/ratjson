@@ -31,6 +31,36 @@ typedef uint32_t (*fn_format_t)(
 typedef const uint8_t *(*fn_buf_ptr_t)(const RatJsonBuf *);
 typedef size_t (*fn_buf_len_t)(const RatJsonBuf *);
 typedef void (*fn_buf_free_t)(RatJsonBuf *);
+typedef uint32_t (*fn_validate_with_options_t)(
+    const uint8_t *, size_t, size_t, size_t, uint32_t, size_t *);
+typedef RatJsonDoc *(*fn_parse_with_options_t)(
+    const uint8_t *, size_t, size_t, size_t, uint32_t, uint32_t *, size_t *);
+typedef uint32_t (*fn_query_many_t)(
+    const RatJsonDoc *,
+    const uint8_t *,
+    size_t,
+    const uint8_t *const *,
+    const size_t *,
+    size_t,
+    size_t *,
+    uint32_t *);
+typedef uint32_t (*fn_diff_t)(
+    const uint8_t *, size_t, const uint8_t *, size_t, uint32_t *, RatJsonBuf **);
+typedef uint32_t (*fn_parse_i64_t)(const uint8_t *, size_t, int64_t *);
+typedef uint32_t (*fn_parse_f64_t)(const uint8_t *, size_t, double *);
+
+static int buf_contains(const uint8_t *ptr, size_t len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || nlen > len) {
+        return 0;
+    }
+    for (size_t i = 0; i + nlen <= len; i++) {
+        if (memcmp(ptr + i, needle, nlen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static void check_cond(int cond, const char *msg, int line) {
     if (!cond) {
@@ -83,6 +113,12 @@ int main(int argc, char **argv) {
     fn_buf_ptr_t p_buf_ptr;
     fn_buf_len_t p_buf_len;
     fn_buf_free_t p_buf_free;
+    fn_validate_with_options_t p_validate_opts;
+    fn_parse_with_options_t p_parse_opts;
+    fn_query_many_t p_query_many;
+    fn_diff_t p_diff;
+    fn_parse_i64_t p_parse_i64;
+    fn_parse_f64_t p_parse_f64;
 
     BIND_SYM(handle, p_version, "ratjson_version");
     BIND_SYM(handle, p_validate, "ratjson_validate");
@@ -97,8 +133,15 @@ int main(int argc, char **argv) {
     BIND_SYM(handle, p_buf_ptr, "ratjson_buf_ptr");
     BIND_SYM(handle, p_buf_len, "ratjson_buf_len");
     BIND_SYM(handle, p_buf_free, "ratjson_buf_free");
+    BIND_SYM(handle, p_validate_opts, "ratjson_validate_with_options");
+    BIND_SYM(handle, p_parse_opts, "ratjson_parse_with_options");
+    BIND_SYM(handle, p_query_many, "ratjson_query_many");
+    BIND_SYM(handle, p_diff, "ratjson_diff");
+    BIND_SYM(handle, p_parse_i64, "ratjson_parse_i64");
+    BIND_SYM(handle, p_parse_f64, "ratjson_parse_f64");
 
     /* 1. Version & NULL handle guards */
+    CHECK(RATJSON_VERSION == 0x000300u);
     CHECK(p_version() == RATJSON_VERSION);
     CHECK(p_node_count(NULL) == 0);
     CHECK(p_max_depth(NULL) == 0);
@@ -267,6 +310,197 @@ int main(int argc, char **argv) {
     CHECK(p_format(NULL, sample_bytes, sample_len, 0, 0, &buf) == RATJSON_ERR_NULL_POINTER);
     CHECK(p_format(doc, sample_bytes, sample_len, 0, 0, NULL) == RATJSON_ERR_NULL_POINTER);
     CHECK(p_format(doc, NULL, 4, 0, 0, &buf) == RATJSON_ERR_NULL_POINTER);
+
+    /* 8. Validate/parse with options (defaults, depth/node limits, duplicate keys, NULL guards) */
+    const char *dup_esc = "{\"a\":1,\"\\u0061\":2}";
+    const uint8_t *dup_esc_bytes = (const uint8_t *)dup_esc;
+    size_t dup_esc_len = strlen(dup_esc);
+    err_off = 999;
+    CHECK(p_validate_opts(dup_esc_bytes, dup_esc_len, 0, 0, 0, &err_off) == RATJSON_ERR_OK);
+    CHECK(err_off == 0);
+    CHECK(p_validate_opts(
+              dup_esc_bytes, dup_esc_len, 0, 0, RATJSON_OPT_REJECT_DUPLICATE_KEYS, &err_off) ==
+          RATJSON_ERR_DUPLICATE_KEY);
+    CHECK(err_off > 0 && err_off < dup_esc_len);
+
+    const char *deep_arr = "[[1]]";
+    CHECK(p_validate_opts((const uint8_t *)deep_arr, strlen(deep_arr), 1, 0, 0, &err_off) ==
+          RATJSON_ERR_DEPTH_LIMIT);
+    const char *three_nodes = "[1,2]";
+    CHECK(p_validate_opts((const uint8_t *)three_nodes, strlen(three_nodes), 0, 2, 0, &err_off) ==
+          RATJSON_ERR_NODE_LIMIT);
+    CHECK(p_validate_opts(NULL, 4, 0, 0, 0, &err_off) == RATJSON_ERR_NULL_POINTER);
+    CHECK(p_validate_opts(NULL, 0, 0, 0, 0, &err_off) == RATJSON_ERR_UNEXPECTED_EOF);
+
+    err_code = 0;
+    err_off = 0;
+    CHECK(p_parse_opts(
+              dup_esc_bytes,
+              dup_esc_len,
+              0,
+              0,
+              RATJSON_OPT_REJECT_DUPLICATE_KEYS,
+              &err_code,
+              &err_off) == NULL);
+    CHECK(err_code == RATJSON_ERR_DUPLICATE_KEY);
+    CHECK(err_off > 0 && err_off < dup_esc_len);
+
+    RatJsonDoc *dup_ok = p_parse_opts(dup_esc_bytes, dup_esc_len, 0, 0, 0, &err_code, &err_off);
+    CHECK(dup_ok != NULL);
+    CHECK(err_code == RATJSON_ERR_OK);
+    p_doc_free(dup_ok);
+
+    CHECK(p_parse_opts(
+              (const uint8_t *)deep_arr, strlen(deep_arr), 1, 0, 0, &err_code, &err_off) == NULL);
+    CHECK(err_code == RATJSON_ERR_DEPTH_LIMIT);
+    CHECK(p_parse_opts(
+              (const uint8_t *)three_nodes, strlen(three_nodes), 0, 2, 0, &err_code, &err_off) ==
+          NULL);
+    CHECK(err_code == RATJSON_ERR_NODE_LIMIT);
+    CHECK(p_parse_opts(NULL, 4, 0, 0, 0, &err_code, &err_off) == NULL);
+    CHECK(err_code == RATJSON_ERR_NULL_POINTER);
+
+    RatJsonDoc *opt_doc = p_parse_opts(
+        sample_bytes, sample_len, 0, 0, RATJSON_OPT_REJECT_DUPLICATE_KEYS, &err_code, &err_off);
+    CHECK(opt_doc != NULL);
+    CHECK(err_code == RATJSON_ERR_OK);
+    p_doc_free(opt_doc);
+
+    /* 9. query_many (empty, hit/miss/invalid/null entry, NULL guards) */
+    CHECK(p_query_many(doc, sample_bytes, sample_len, NULL, NULL, 0, NULL, NULL) == RATJSON_ERR_OK);
+    const uint8_t *ptrs[6];
+    size_t ptr_lens[6];
+    size_t out_indices[6];
+    uint32_t out_codes[6];
+    ptrs[0] = NULL;
+    ptr_lens[0] = 0;
+    ptrs[1] = (const uint8_t *)p_slash;
+    ptr_lens[1] = strlen(p_slash);
+    ptrs[2] = (const uint8_t *)p_tilde_num;
+    ptr_lens[2] = strlen(p_tilde_num);
+    ptrs[3] = (const uint8_t *)p_missing;
+    ptr_lens[3] = strlen(p_missing);
+    ptrs[4] = (const uint8_t *)p_invalid;
+    ptr_lens[4] = strlen(p_invalid);
+    ptrs[5] = NULL;
+    ptr_lens[5] = 2;
+
+    CHECK(p_query_many(doc, sample_bytes, sample_len, ptrs, ptr_lens, 6, out_indices, out_codes) ==
+          RATJSON_ERR_OK);
+    CHECK(out_codes[0] == RATJSON_ERR_OK && out_indices[0] == 0);
+    CHECK(out_codes[1] == RATJSON_ERR_OK && nodes[out_indices[1]].tag == RATJSON_TAG_STRING);
+    CHECK(out_codes[2] == RATJSON_ERR_OK && nodes[out_indices[2]].tag == RATJSON_TAG_NUMBER);
+    CHECK(out_codes[3] == RATJSON_ERR_NOT_FOUND);
+    CHECK(out_codes[4] == RATJSON_ERR_INVALID_POINTER);
+    CHECK(out_codes[5] == RATJSON_ERR_NULL_POINTER);
+
+    CHECK(p_query_many(NULL, sample_bytes, sample_len, ptrs, ptr_lens, 0, out_indices, out_codes) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(p_query_many(doc, sample_bytes, sample_len, NULL, ptr_lens, 1, out_indices, out_codes) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(p_query_many(doc, sample_bytes, sample_len, ptrs, NULL, 1, out_indices, out_codes) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(p_query_many(doc, sample_bytes, sample_len, ptrs, ptr_lens, 1, NULL, out_codes) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(p_query_many(doc, sample_bytes, sample_len, ptrs, ptr_lens, 1, out_indices, NULL) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(p_query_many(doc, NULL, 4, ptrs, ptr_lens, 1, out_indices, out_codes) ==
+          RATJSON_ERR_NULL_POINTER);
+
+    /* 10. diff (equal, differences, parse error, NULL guards) */
+    uint32_t is_eq = 99;
+    const char *eq_a = "{\"b\":1,\"a\":2}";
+    const char *eq_b = "{ \"a\": 2, \"b\": 1 }";
+    buf = NULL;
+    CHECK(p_diff(
+              (const uint8_t *)eq_a,
+              strlen(eq_a),
+              (const uint8_t *)eq_b,
+              strlen(eq_b),
+              &is_eq,
+              &buf) == RATJSON_ERR_OK);
+    CHECK(is_eq == 1);
+    CHECK(buf != NULL);
+    CHECK(p_buf_len(buf) == 2 && memcmp(p_buf_ptr(buf), "[]", 2) == 0);
+    p_buf_free(buf);
+    buf = NULL;
+
+    const char *diff_a = "{\"a\":1,\"b\":2,\"c\":3}";
+    const char *diff_b = "{\"a\":1,\"b\":9,\"d\":4}";
+    CHECK(p_diff(
+              (const uint8_t *)diff_a,
+              strlen(diff_a),
+              (const uint8_t *)diff_b,
+              strlen(diff_b),
+              &is_eq,
+              &buf) == RATJSON_ERR_OK);
+    CHECK(is_eq == 0);
+    CHECK(buf != NULL);
+    CHECK(buf_contains(p_buf_ptr(buf), p_buf_len(buf), "\"op\":\"add\""));
+    CHECK(buf_contains(p_buf_ptr(buf), p_buf_len(buf), "\"op\":\"remove\""));
+    CHECK(buf_contains(p_buf_ptr(buf), p_buf_len(buf), "\"op\":\"replace\""));
+    p_buf_free(buf);
+    buf = NULL;
+
+    is_eq = 1;
+    buf = (RatJsonBuf *)1;
+    CHECK(p_diff(
+              (const uint8_t *)bad_json,
+              strlen(bad_json),
+              (const uint8_t *)eq_b,
+              strlen(eq_b),
+              &is_eq,
+              &buf) != RATJSON_ERR_OK);
+    CHECK(is_eq == 0 && buf == NULL);
+    CHECK(p_diff((const uint8_t *)eq_a, strlen(eq_a), (const uint8_t *)eq_b, strlen(eq_b), NULL, &buf) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(p_diff((const uint8_t *)eq_a, strlen(eq_a), (const uint8_t *)eq_b, strlen(eq_b), &is_eq, NULL) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(p_diff(NULL, 3, (const uint8_t *)eq_b, strlen(eq_b), &is_eq, &buf) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(p_diff((const uint8_t *)eq_a, strlen(eq_a), NULL, 3, &is_eq, &buf) ==
+          RATJSON_ERR_NULL_POINTER);
+
+    /* 11. parse_i64 & parse_f64 */
+    int64_t iv = 42;
+    CHECK(p_parse_i64((const uint8_t *)"0", 1, &iv) == RATJSON_ERR_OK && iv == 0);
+    CHECK(p_parse_i64((const uint8_t *)"-0", 2, &iv) == RATJSON_ERR_OK && iv == 0);
+    const char *i64_max_s = "9223372036854775807";
+    const char *i64_min_s = "-9223372036854775808";
+    const char *i64_ovf_s = "9223372036854775808";
+    CHECK(p_parse_i64((const uint8_t *)i64_max_s, strlen(i64_max_s), &iv) == RATJSON_ERR_OK &&
+          iv == INT64_MAX);
+    CHECK(p_parse_i64((const uint8_t *)i64_min_s, strlen(i64_min_s), &iv) == RATJSON_ERR_OK &&
+          iv == INT64_MIN);
+    iv = 99;
+    CHECK(p_parse_i64((const uint8_t *)i64_ovf_s, strlen(i64_ovf_s), &iv) ==
+          RATJSON_ERR_INVALID_NUMBER);
+    CHECK(iv == 0);
+    CHECK(p_parse_i64((const uint8_t *)"1.5", 3, &iv) == RATJSON_ERR_INVALID_NUMBER);
+    CHECK(p_parse_i64((const uint8_t *)"01", 2, &iv) == RATJSON_ERR_INVALID_NUMBER);
+    CHECK(p_parse_i64(NULL, 0, &iv) == RATJSON_ERR_INVALID_NUMBER);
+    CHECK(p_parse_i64(NULL, 2, &iv) == RATJSON_ERR_NULL_POINTER);
+    CHECK(p_parse_i64((const uint8_t *)"1", 1, NULL) == RATJSON_ERR_NULL_POINTER);
+
+    double fv = 42.0;
+    uint64_t fbits = 0;
+    CHECK(p_parse_f64((const uint8_t *)"2.5", 3, &fv) == RATJSON_ERR_OK && fv == 2.5);
+    CHECK(p_parse_f64((const uint8_t *)"-0.0", 4, &fv) == RATJSON_ERR_OK);
+    memcpy(&fbits, &fv, sizeof(fbits));
+    CHECK(fbits == 0x8000000000000000ULL);
+    CHECK(p_parse_f64((const uint8_t *)"1e3", 3, &fv) == RATJSON_ERR_OK && fv == 1000.0);
+    const char *min_sub = "5e-324";
+    CHECK(p_parse_f64((const uint8_t *)min_sub, strlen(min_sub), &fv) == RATJSON_ERR_OK);
+    memcpy(&fbits, &fv, sizeof(fbits));
+    CHECK(fbits == 1ULL);
+    fv = 99.0;
+    CHECK(p_parse_f64((const uint8_t *)"1e309", 5, &fv) == RATJSON_ERR_INVALID_NUMBER);
+    CHECK(fv == 0.0);
+    CHECK(p_parse_f64((const uint8_t *)"NaN", 3, &fv) == RATJSON_ERR_INVALID_NUMBER);
+    CHECK(p_parse_f64((const uint8_t *)".5", 2, &fv) == RATJSON_ERR_INVALID_NUMBER);
+    CHECK(p_parse_f64(NULL, 0, &fv) == RATJSON_ERR_INVALID_NUMBER);
+    CHECK(p_parse_f64(NULL, 2, &fv) == RATJSON_ERR_NULL_POINTER);
+    CHECK(p_parse_f64((const uint8_t *)"1.0", 3, NULL) == RATJSON_ERR_NULL_POINTER);
 
     p_doc_free(doc);
     CHECK(dlclose(handle) == 0);

@@ -8,8 +8,10 @@ mod args;
 mod tests;
 
 use args::{BenchMode, CliAction, VERSION_TEXT, help_text, parse_args};
-use json_core::{FLAG_HAS_ESCAPE, JsonError, TAG_STRING, TapeStats, error_message};
-use std::io::{Read, Write};
+use json_core::{
+    FLAG_HAS_ESCAPE, JsonError, ParseOptions, TAG_STRING, Tape, TapeStats, error_message,
+};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::time::Instant;
 
 fn format_json_error(err: JsonError) -> String {
@@ -162,38 +164,28 @@ fn duration_to_u64_ns(ns: u128) -> u64 {
     }
 }
 
-fn run_validate(input: &str) -> Result<(), String> {
-    let data = read_input(input)?;
-    match json_core::validate(data.as_slice()) {
-        Ok(()) => Ok(()),
-        Err(err) => Err(format_json_error(err)),
+pub(crate) fn format_jsonl_stats_json(total: usize, valid: usize, empty: usize) -> String {
+    format!("{{\"lines_total\":{total},\"lines_valid\":{valid},\"lines_empty\":{empty}}}")
+}
+
+pub(crate) fn is_blank_json_line(line: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < line.len() {
+        let b = line[i];
+        if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+            return false;
+        }
+        i += 1;
     }
+    true
 }
 
-fn run_fmt(input: &str, pretty_indent: Option<usize>) -> Result<(), String> {
-    let data = read_input(input)?;
-    let tape = match json_core::parse(data.as_slice()) {
-        Ok(t) => t,
-        Err(err) => return Err(format_json_error(err)),
-    };
-    let out = match pretty_indent {
-        None => json_core::format_compact(data.as_slice(), &tape),
-        Some(indent) => json_core::format_pretty(data.as_slice(), &tape, indent),
-    };
-    write_stdout_with_newline(out.as_slice())
-}
-
-fn run_get(raw: bool, path: &str, input: &str) -> Result<(), String> {
-    let data = read_input(input)?;
-    let slice = data.as_slice();
-    let tape = match json_core::parse(slice) {
-        Ok(t) => t,
-        Err(err) => return Err(format_json_error(err)),
-    };
-    let idx = match json_core::query_path(slice, &tape, path.as_bytes()) {
-        Ok(i) => i,
-        Err(err) => return Err(format_json_error(err)),
-    };
+fn extract_node_bytes(
+    slice: &[u8],
+    tape: &Tape,
+    idx: usize,
+    raw: bool,
+) -> Result<Vec<u8>, String> {
     let nodes = tape.nodes.as_slice();
     if idx >= nodes.len() {
         return Err(String::from("query returned out-of-bounds tape index"));
@@ -208,27 +200,281 @@ fn run_get(raw: bool, path: &str, input: &str) -> Result<(), String> {
             None => return Err(String::from("string node span is out of bounds")),
         };
         if (node.flags & FLAG_HAS_ESCAPE) != 0 {
-            let unescaped = match json_core::unescape_string(span) {
-                Ok(b) => b,
-                Err(err) => return Err(format_json_error(err)),
+            return match json_core::unescape_string(span) {
+                Ok(b) => Ok(b),
+                Err(err) => Err(format_json_error(err)),
             };
-            return write_stdout_with_newline(unescaped.as_slice());
         }
-        return write_stdout_with_newline(span);
+        return Ok(span.to_vec());
     }
-    let out = json_core::format_node_compact(slice, &tape, idx);
+    Ok(json_core::format_node_compact(slice, tape, idx))
+}
+
+fn run_validate(input: &str, opts: ParseOptions) -> Result<(), String> {
+    let data = read_input(input)?;
+    match json_core::validate_with_options(data.as_slice(), opts) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(format_json_error(err)),
+    }
+}
+
+fn run_fmt(input: &str, pretty_indent: Option<usize>, opts: ParseOptions) -> Result<(), String> {
+    let data = read_input(input)?;
+    let tape = match json_core::parse_with_options(data.as_slice(), opts) {
+        Ok(t) => t,
+        Err(err) => return Err(format_json_error(err)),
+    };
+    let out = match pretty_indent {
+        None => json_core::format_compact(data.as_slice(), &tape),
+        Some(indent) => json_core::format_pretty(data.as_slice(), &tape, indent),
+    };
     write_stdout_with_newline(out.as_slice())
 }
 
-fn run_stats(input: &str) -> Result<(), String> {
+fn run_get(raw: bool, path: &str, input: &str, opts: ParseOptions) -> Result<(), String> {
     let data = read_input(input)?;
-    let tape = match json_core::parse(data.as_slice()) {
+    let slice = data.as_slice();
+    let tape = match json_core::parse_with_options(slice, opts) {
+        Ok(t) => t,
+        Err(err) => return Err(format_json_error(err)),
+    };
+    let idx = match json_core::query_path(slice, &tape, path.as_bytes()) {
+        Ok(i) => i,
+        Err(err) => return Err(format_json_error(err)),
+    };
+    let out = extract_node_bytes(slice, &tape, idx, raw)?;
+    write_stdout_with_newline(out.as_slice())
+}
+
+fn run_get_many(
+    raw: bool,
+    pointers: &[String],
+    input: &str,
+    opts: ParseOptions,
+) -> Result<(), String> {
+    let data = read_input(input)?;
+    let slice = data.as_slice();
+    let tape = match json_core::parse_with_options(slice, opts) {
+        Ok(t) => t,
+        Err(err) => return Err(format_json_error(err)),
+    };
+    let mut ptr_slices: Vec<&[u8]> = Vec::with_capacity(pointers.len());
+    let mut pi: usize = 0;
+    while pi < pointers.len() {
+        ptr_slices.push(pointers[pi].as_bytes());
+        pi += 1;
+    }
+    let results = json_core::query_many(slice, &tape, ptr_slices.as_slice());
+    let mut out_buf: Vec<u8> = Vec::new();
+    if !raw {
+        out_buf.push(b'[');
+    }
+    let mut i: usize = 0;
+    while i < results.len() {
+        let idx = match results[i] {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(format!(
+                    "pointer {} ('{}'): {}",
+                    i,
+                    pointers[i],
+                    format_json_error(err)
+                ));
+            }
+        };
+        let item = extract_node_bytes(slice, &tape, idx, raw)?;
+        if raw {
+            out_buf.extend_from_slice(item.as_slice());
+            out_buf.push(b'\n');
+        } else {
+            if i > 0 {
+                out_buf.push(b',');
+            }
+            out_buf.extend_from_slice(item.as_slice());
+        }
+        i += 1;
+    }
+    if raw {
+        let mut out = std::io::stdout();
+        if let Err(e) = out.write_all(out_buf.as_slice()) {
+            return Err(format!("failed to write stdout: {e}"));
+        }
+        if let Err(e) = out.flush() {
+            return Err(format!("failed to flush stdout: {e}"));
+        }
+        Ok(())
+    } else {
+        out_buf.push(b']');
+        write_stdout_with_newline(out_buf.as_slice())
+    }
+}
+
+fn run_stats(input: &str, opts: ParseOptions) -> Result<(), String> {
+    let data = read_input(input)?;
+    let tape = match json_core::parse_with_options(data.as_slice(), opts) {
         Ok(t) => t,
         Err(err) => return Err(format_json_error(err)),
     };
     let stats = json_core::tape_stats(&tape);
     let line = format_stats_json(data.len(), &stats);
     write_stdout_with_newline(line.as_bytes())
+}
+
+fn validate_jsonl_reader<R: BufRead>(reader: &mut R, opts: ParseOptions) -> Result<(), String> {
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut total: usize = 0;
+    let mut valid: usize = 0;
+    let mut empty: usize = 0;
+    loop {
+        line_buf.clear();
+        let n = match reader.read_until(b'\n', &mut line_buf) {
+            Ok(v) => v,
+            Err(e) => return Err(format!("failed to read line {}: {e}", total.saturating_add(1))),
+        };
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(1);
+        match json_core::validate_jsonl_line(line_buf.as_slice(), opts) {
+            Ok(true) => {
+                valid = valid.saturating_add(1);
+            }
+            Ok(false) => {
+                empty = empty.saturating_add(1);
+            }
+            Err(err) => {
+                return Err(format!("line {total}: {}", format_json_error(err)));
+            }
+        }
+    }
+    let summary = format_jsonl_stats_json(total, valid, empty);
+    write_stdout_with_newline(summary.as_bytes())
+}
+
+fn run_validate_jsonl(input: &str, opts: ParseOptions) -> Result<(), String> {
+    if input == "-" {
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        return validate_jsonl_reader(&mut reader, opts);
+    }
+    let file = match std::fs::File::open(input) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("failed to open '{input}': {e}")),
+    };
+    let mut reader = BufReader::new(file);
+    validate_jsonl_reader(&mut reader, opts)
+}
+
+fn stream_reader<R: BufRead>(
+    reader: &mut R,
+    pointer: Option<&str>,
+    raw: bool,
+    opts: ParseOptions,
+) -> Result<(), String> {
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut line_no: usize = 0;
+    let mut out = std::io::stdout();
+    loop {
+        line_buf.clear();
+        let n = match reader.read_until(b'\n', &mut line_buf) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(format!(
+                    "failed to read line {}: {e}",
+                    line_no.saturating_add(1)
+                ));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        line_no = line_no.saturating_add(1);
+        let line = line_buf.as_slice();
+        if is_blank_json_line(line) {
+            continue;
+        }
+        let tape = match json_core::parse_with_options(line, opts) {
+            Ok(t) => t,
+            Err(err) => return Err(format!("line {line_no}: {}", format_json_error(err))),
+        };
+        let emitted = match pointer {
+            Some(ptr) => {
+                let idx = match json_core::query_pointer(line, &tape, ptr.as_bytes()) {
+                    Ok(i) => i,
+                    Err(err) => {
+                        return Err(format!("line {line_no}: {}", format_json_error(err)));
+                    }
+                };
+                match extract_node_bytes(line, &tape, idx, raw) {
+                    Ok(b) => b,
+                    Err(msg) => return Err(format!("line {line_no}: {msg}")),
+                }
+            }
+            None => {
+                if raw {
+                    match extract_node_bytes(line, &tape, 0, true) {
+                        Ok(b) => b,
+                        Err(msg) => return Err(format!("line {line_no}: {msg}")),
+                    }
+                } else {
+                    json_core::format_compact(line, &tape)
+                }
+            }
+        };
+        if let Err(e) = out.write_all(emitted.as_slice()) {
+            return Err(format!("failed to write stdout: {e}"));
+        }
+        if let Err(e) = out.write_all(b"\n") {
+            return Err(format!("failed to write stdout: {e}"));
+        }
+        if let Err(e) = out.flush() {
+            return Err(format!("failed to flush stdout: {e}"));
+        }
+    }
+    Ok(())
+}
+
+fn run_stream(
+    input: &str,
+    pointer: Option<&str>,
+    raw: bool,
+    opts: ParseOptions,
+) -> Result<(), String> {
+    if input == "-" {
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        return stream_reader(&mut reader, pointer, raw, opts);
+    }
+    let file = match std::fs::File::open(input) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("failed to open '{input}': {e}")),
+    };
+    let mut reader = BufReader::new(file);
+    stream_reader(&mut reader, pointer, raw, opts)
+}
+
+fn run_diff(file_a: &str, file_b: &str) -> Result<i32, String> {
+    if file_a == "-" && file_b == "-" {
+        return Err(String::from("cannot read stdin for both diff inputs"));
+    }
+    let data_a = read_input(file_a)?;
+    let data_b = read_input(file_b)?;
+    let tape_a = match json_core::parse(data_a.as_slice()) {
+        Ok(t) => t,
+        Err(err) => return Err(format!("{file_a}: {}", format_json_error(err))),
+    };
+    let tape_b = match json_core::parse(data_b.as_slice()) {
+        Ok(t) => t,
+        Err(err) => return Err(format!("{file_b}: {}", format_json_error(err))),
+    };
+    let entries = json_core::diff_tapes(data_a.as_slice(), &tape_a, data_b.as_slice(), &tape_b);
+    let json = json_core::format_diff_json(entries.as_slice());
+    write_stdout_with_newline(json.as_slice())?;
+    if entries.is_empty() {
+        Ok(0)
+    } else {
+        Ok(1)
+    }
 }
 
 fn run_bench(input: &str, iters: usize, mode: BenchMode) -> Result<(), String> {
@@ -346,13 +592,47 @@ fn run(raw_args: &[String]) -> i32 {
                 Ok(())
             }
         }
-        CliAction::Validate { input } => run_validate(input.as_str()),
+        CliAction::Validate { input, opts } => run_validate(input.as_str(), opts),
         CliAction::Fmt {
             input,
             pretty_indent,
-        } => run_fmt(input.as_str(), pretty_indent),
-        CliAction::Get { raw, path, input } => run_get(raw, path.as_str(), input.as_str()),
-        CliAction::Stats { input } => run_stats(input.as_str()),
+            opts,
+        } => run_fmt(input.as_str(), pretty_indent, opts),
+        CliAction::Get {
+            raw,
+            path,
+            input,
+            opts,
+        } => run_get(raw, path.as_str(), input.as_str(), opts),
+        CliAction::GetMany {
+            raw,
+            pointers,
+            input,
+            opts,
+        } => run_get_many(raw, pointers.as_slice(), input.as_str(), opts),
+        CliAction::Stats { input, opts } => run_stats(input.as_str(), opts),
+        CliAction::ValidateJsonl { input, opts } => run_validate_jsonl(input.as_str(), opts),
+        CliAction::Stream {
+            pointer,
+            raw,
+            input,
+            opts,
+        } => {
+            let ptr = match pointer {
+                Some(ref p) => Some(p.as_str()),
+                None => None,
+            };
+            run_stream(input.as_str(), ptr, raw, opts)
+        }
+        CliAction::Diff { file_a, file_b } => {
+            return match run_diff(file_a.as_str(), file_b.as_str()) {
+                Ok(code) => code,
+                Err(msg) => {
+                    eprintln!("ratjson: error: {msg}");
+                    2
+                }
+            };
+        }
         CliAction::Bench { input, iters, mode } => run_bench(input.as_str(), iters, mode),
     };
     match result {

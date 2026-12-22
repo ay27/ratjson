@@ -29,6 +29,13 @@ pub const ERR_NODE_LIMIT: u32 = 11;
 pub const ERR_INVALID_POINTER: u32 = 12;
 pub const ERR_NULL_POINTER: u32 = 13;
 pub const ERR_NOT_FOUND: u32 = 14;
+pub const ERR_DUPLICATE_KEY: u32 = 15;
+
+pub const OPT_REJECT_DUPLICATE_KEYS: u32 = 1;
+
+pub const DIFF_ADDED: u8 = 1;
+pub const DIFF_REMOVED: u8 = 2;
+pub const DIFF_CHANGED: u8 = 3;
 
 pub const DEFAULT_MAX_DEPTH: usize = 1024;
 pub const DEFAULT_MAX_NODES: usize = 67_108_864;
@@ -66,6 +73,19 @@ pub struct ParseLimits {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct ParseOptions {
+    pub max_depth: usize,
+    pub max_nodes: usize,
+    pub reject_duplicate_keys: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct DiffEntry {
+    pub kind: u8,
+    pub path: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
 pub struct TapeStats {
     pub node_count: usize,
     pub object_count: usize,
@@ -100,6 +120,17 @@ impl ParseLimits {
         ParseLimits {
             max_depth: DEFAULT_MAX_DEPTH,
             max_nodes: DEFAULT_MAX_NODES,
+        }
+    }
+}
+
+impl ParseOptions {
+    #[total]
+    pub fn default_options() -> ParseOptions {
+        ParseOptions {
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: DEFAULT_MAX_NODES,
+            reject_duplicate_keys: false,
         }
     }
 }
@@ -168,6 +199,8 @@ pub fn error_message(code: u32) -> &'static str {
         "null pointer with non-zero length"
     } else if code == ERR_NOT_FOUND {
         "value not found"
+    } else if code == ERR_DUPLICATE_KEY {
+        "duplicate key in object"
     } else {
         "unknown error"
     }

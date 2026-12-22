@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ratjson"
-version = "0.1.0"
+version = "0.3.0"
 description = "Zero-dependency ctypes bindings for libratjson.so"
 readme = "c_ext/README.md"
 license = {text = "MIT"}

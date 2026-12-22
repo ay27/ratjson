@@ -1,0 +1,514 @@
+//! Iterative structural JSON diff and compact JSON diff serialization.
+
+use crate::keys::{
+    KeyRef, cmp_key_ref, dedup_sorted_keys_last_wins, extract_object_keys, sort_key_refs,
+};
+use crate::num::{parse_f64, parse_i64, parse_u64};
+use crate::query::{eq_bytes, next_sibling_idx};
+use crate::types::{
+    DIFF_ADDED, DIFF_CHANGED, DIFF_REMOVED, DiffEntry, FLAG_HAS_ESCAPE, TAG_ARRAY_START, TAG_FALSE,
+    TAG_NULL, TAG_NUMBER, TAG_OBJECT_START, TAG_STRING, TAG_TRUE, Tape, TapeNode,
+};
+use crate::utf8::unescape_string;
+
+const WORK_COMPARE: u8 = 0;
+const WORK_EMIT: u8 = 1;
+
+#[derive(Drop)]
+struct DiffWork {
+    mode: u8,
+    emit_kind: u8,
+    idx_a: usize,
+    idx_b: usize,
+    path: Vec<u8>,
+}
+
+impl DiffWork {
+    #[total]
+    fn compare(idx_a: usize, idx_b: usize, path: Vec<u8>) -> DiffWork {
+        DiffWork {
+            mode: WORK_COMPARE,
+            emit_kind: 0,
+            idx_a,
+            idx_b,
+            path,
+        }
+    }
+
+    #[total]
+    fn emit(kind: u8, path: Vec<u8>) -> DiffWork {
+        DiffWork {
+            mode: WORK_EMIT,
+            emit_kind: kind,
+            idx_a: 0,
+            idx_b: 0,
+            path,
+        }
+    }
+}
+
+#[total]
+fn canonical_f64_bits(v: f64) -> u64 {
+    let bits = v.to_bits();
+    if bits == 0x8000_0000_0000_0000 {
+        0
+    } else {
+        bits
+    }
+}
+
+#[total]
+fn numbers_equal(raw_a: &[u8], raw_b: &[u8]) -> bool {
+    if eq_bytes(raw_a, raw_b) {
+        return true;
+    }
+    match parse_i64(raw_a) {
+        Ok(ia) => match parse_i64(raw_b) {
+            Ok(ib) => return ia == ib,
+            Err(_) => {}
+        },
+        Err(_) => {}
+    }
+    match parse_u64(raw_a) {
+        Ok(ua) => match parse_u64(raw_b) {
+            Ok(ub) => return ua == ub,
+            Err(_) => {}
+        },
+        Err(_) => {}
+    }
+    match parse_f64(raw_a) {
+        Ok(fa) => match parse_f64(raw_b) {
+            Ok(fb) => canonical_f64_bits(fa) == canonical_f64_bits(fb),
+            Err(_) => false,
+        },
+        Err(_) => match parse_f64(raw_b) {
+            Ok(_) => false,
+            Err(_) => eq_bytes(raw_a, raw_b),
+        },
+    }
+}
+
+#[total]
+fn strings_equal(input_a: &[u8], node_a: TapeNode, input_b: &[u8], node_b: TapeNode) -> bool {
+    let raw_a = if node_a.start <= node_a.end && node_a.end <= input_a.len() {
+        &input_a[node_a.start..node_a.end]
+    } else {
+        &[]
+    };
+    let raw_b = if node_b.start <= node_b.end && node_b.end <= input_b.len() {
+        &input_b[node_b.start..node_b.end]
+    } else {
+        &[]
+    };
+    let esc_a = (node_a.flags & FLAG_HAS_ESCAPE) != 0;
+    let esc_b = (node_b.flags & FLAG_HAS_ESCAPE) != 0;
+    if !esc_a && !esc_b {
+        return eq_bytes(raw_a, raw_b);
+    }
+    if esc_a && !esc_b {
+        return match unescape_string(raw_a) {
+            Ok(ua) => eq_bytes(ua.as_slice(), raw_b),
+            Err(_) => false,
+        };
+    }
+    if !esc_a && esc_b {
+        return match unescape_string(raw_b) {
+            Ok(ub) => eq_bytes(raw_a, ub.as_slice()),
+            Err(_) => false,
+        };
+    }
+    match unescape_string(raw_a) {
+        Ok(ua) => match unescape_string(raw_b) {
+            Ok(ub) => eq_bytes(ua.as_slice(), ub.as_slice()),
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
+#[total]
+fn append_pointer_index(base: &[u8], idx: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(base.len().saturating_add(22));
+    out.extend_from_slice(base);
+    out.push(b'/');
+    if idx == 0 {
+        out.push(b'0');
+        return out;
+    }
+    let mut digits: [u8; 20] = [0; 20];
+    let mut n: usize = 0;
+    let mut v = idx;
+    while n < 20 && v > 0 {
+        let d = (v % 10) as u8;
+        digits[n] = b'0' + d;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(digits[n]);
+    }
+    out
+}
+
+#[total]
+fn append_pointer_token(base: &[u8], tok: &[u8]) -> Vec<u8> {
+    let tlen = tok.len();
+    let mut out: Vec<u8> = Vec::with_capacity(base.len().saturating_add(tlen).saturating_add(1));
+    out.extend_from_slice(base);
+    out.push(b'/');
+    let mut i: usize = 0;
+    while i < tlen {
+        let b = tok[i];
+        if b == b'~' {
+            out.push(b'~');
+            out.push(b'0');
+        } else if b == b'/' {
+            out.push(b'~');
+            out.push(b'1');
+        } else {
+            out.push(b);
+        }
+        i += 1;
+    }
+    out
+}
+
+#[total]
+fn append_pointer_key_ref(base: &[u8], input: &[u8], arena: &[u8], k: KeyRef) -> Vec<u8> {
+    let tok = if k.from_arena {
+        if k.start <= k.end && k.end <= arena.len() {
+            &arena[k.start..k.end]
+        } else {
+            &[]
+        }
+    } else if k.start <= k.end && k.end <= input.len() {
+        &input[k.start..k.end]
+    } else {
+        &[]
+    };
+    append_pointer_token(base, tok)
+}
+
+#[total]
+fn push_reversed(work: &mut Vec<DiffWork>, children: &mut Vec<DiffWork>) {
+    while !children.is_empty() {
+        match children.pop() {
+            Some(item) => work.push(item),
+            None => break,
+        }
+    }
+}
+
+#[total]
+fn diff_arrays(
+    nodes_a: &[TapeNode],
+    nodes_b: &[TapeNode],
+    idx_a: usize,
+    idx_b: usize,
+    path: &[u8],
+    work: &mut Vec<DiffWork>,
+) {
+    let nlen_a = nodes_a.len();
+    let nlen_b = nodes_b.len();
+    if idx_a >= nlen_a || idx_b >= nlen_b {
+        return;
+    }
+    let arr_a = nodes_a[idx_a];
+    let arr_b = nodes_b[idx_b];
+    let end_a = if arr_a.extra < nlen_a { arr_a.extra } else { nlen_a };
+    let end_b = if arr_b.extra < nlen_b { arr_b.extra } else { nlen_b };
+    let mut ca = idx_a + 1;
+    let mut cb = idx_b + 1;
+    let mut elem_i: usize = 0;
+    let mut children: Vec<DiffWork> = Vec::new();
+    while ca < end_a && cb < end_b {
+        let child_path = append_pointer_index(path, elem_i);
+        children.push(DiffWork::compare(ca, cb, child_path));
+        let na = next_sibling_idx(nodes_a, ca);
+        let nb = next_sibling_idx(nodes_b, cb);
+        elem_i = elem_i.saturating_add(1);
+        if na <= ca || nb <= cb {
+            push_reversed(work, &mut children);
+            return;
+        }
+        ca = na;
+        cb = nb;
+    }
+    while ca < end_a {
+        let child_path = append_pointer_index(path, elem_i);
+        children.push(DiffWork::emit(DIFF_REMOVED, child_path));
+        let na = next_sibling_idx(nodes_a, ca);
+        elem_i = elem_i.saturating_add(1);
+        if na <= ca {
+            break;
+        }
+        ca = na;
+    }
+    while cb < end_b {
+        let child_path = append_pointer_index(path, elem_i);
+        children.push(DiffWork::emit(DIFF_ADDED, child_path));
+        let nb = next_sibling_idx(nodes_b, cb);
+        elem_i = elem_i.saturating_add(1);
+        if nb <= cb {
+            break;
+        }
+        cb = nb;
+    }
+    push_reversed(work, &mut children);
+}
+
+#[total]
+fn diff_objects(
+    input_a: &[u8],
+    nodes_a: &[TapeNode],
+    input_b: &[u8],
+    nodes_b: &[TapeNode],
+    idx_a: usize,
+    idx_b: usize,
+    path: &[u8],
+    work: &mut Vec<DiffWork>,
+) {
+    let mut arena_a: Vec<u8> = Vec::new();
+    let mut raw_keys_a: Vec<KeyRef> = Vec::new();
+    extract_object_keys(input_a, nodes_a, idx_a, &mut arena_a, &mut raw_keys_a);
+    sort_key_refs(input_a, arena_a.as_slice(), &mut raw_keys_a);
+    let keys_a = dedup_sorted_keys_last_wins(input_a, arena_a.as_slice(), raw_keys_a.as_slice());
+
+    let mut arena_b: Vec<u8> = Vec::new();
+    let mut raw_keys_b: Vec<KeyRef> = Vec::new();
+    extract_object_keys(input_b, nodes_b, idx_b, &mut arena_b, &mut raw_keys_b);
+    sort_key_refs(input_b, arena_b.as_slice(), &mut raw_keys_b);
+    let keys_b = dedup_sorted_keys_last_wins(input_b, arena_b.as_slice(), raw_keys_b.as_slice());
+
+    let la = keys_a.len();
+    let lb = keys_b.len();
+    let mut ia: usize = 0;
+    let mut ib: usize = 0;
+    let mut children: Vec<DiffWork> = Vec::new();
+
+    while ia < la && ib < lb {
+        let ka = keys_a[ia];
+        let kb = keys_b[ib];
+        let ord = cmp_key_ref(
+            input_a,
+            arena_a.as_slice(),
+            ka,
+            input_b,
+            arena_b.as_slice(),
+            kb,
+        );
+        if ord < 0 {
+            let child_path = append_pointer_key_ref(path, input_a, arena_a.as_slice(), ka);
+            children.push(DiffWork::emit(DIFF_REMOVED, child_path));
+            ia += 1;
+        } else if ord > 0 {
+            let child_path = append_pointer_key_ref(path, input_b, arena_b.as_slice(), kb);
+            children.push(DiffWork::emit(DIFF_ADDED, child_path));
+            ib += 1;
+        } else {
+            let child_path = append_pointer_key_ref(path, input_a, arena_a.as_slice(), ka);
+            children.push(DiffWork::compare(ka.val_idx, kb.val_idx, child_path));
+            ia += 1;
+            ib += 1;
+        }
+    }
+    while ia < la {
+        let ka = keys_a[ia];
+        let child_path = append_pointer_key_ref(path, input_a, arena_a.as_slice(), ka);
+        children.push(DiffWork::emit(DIFF_REMOVED, child_path));
+        ia += 1;
+    }
+    while ib < lb {
+        let kb = keys_b[ib];
+        let child_path = append_pointer_key_ref(path, input_b, arena_b.as_slice(), kb);
+        children.push(DiffWork::emit(DIFF_ADDED, child_path));
+        ib += 1;
+    }
+    push_reversed(work, &mut children);
+}
+
+/// Computes an iterative, deterministic structural JSON diff between two parsed tapes,
+/// ignoring whitespace and object key order.
+#[total]
+pub fn diff_tapes(
+    input_a: &[u8],
+    tape_a: &Tape,
+    input_b: &[u8],
+    tape_b: &Tape,
+) -> Vec<DiffEntry> {
+    let nodes_a = tape_a.nodes.as_slice();
+    let nodes_b = tape_b.nodes.as_slice();
+    let nlen_a = nodes_a.len();
+    let nlen_b = nodes_b.len();
+    let mut out: Vec<DiffEntry> = Vec::new();
+    if nlen_a == 0 && nlen_b == 0 {
+        return out;
+    }
+    if nlen_a == 0 {
+        out.push(DiffEntry {
+            kind: DIFF_ADDED,
+            path: Vec::new(),
+        });
+        return out;
+    }
+    if nlen_b == 0 {
+        out.push(DiffEntry {
+            kind: DIFF_REMOVED,
+            path: Vec::new(),
+        });
+        return out;
+    }
+
+    let mut work: Vec<DiffWork> = Vec::new();
+    work.push(DiffWork::compare(0, 0, Vec::new()));
+
+    let max_steps = nlen_a.saturating_add(nlen_b);
+    let mut steps: usize = 0;
+    while steps < max_steps && !work.is_empty() {
+        steps += 1;
+        let task = match work.pop() {
+            Some(t) => t,
+            None => break,
+        };
+        if task.mode == WORK_EMIT {
+            out.push(DiffEntry {
+                kind: task.emit_kind,
+                path: task.path,
+            });
+            continue;
+        }
+        if task.idx_a >= nlen_a || task.idx_b >= nlen_b {
+            out.push(DiffEntry {
+                kind: DIFF_CHANGED,
+                path: task.path,
+            });
+            continue;
+        }
+        let na = nodes_a[task.idx_a];
+        let nb = nodes_b[task.idx_b];
+        let ta = na.tag;
+        let tb = nb.tag;
+
+        if ta == TAG_NULL && tb == TAG_NULL {
+            // Equal
+        } else if (ta == TAG_TRUE && tb == TAG_TRUE) || (ta == TAG_FALSE && tb == TAG_FALSE) {
+            // Equal
+        } else if ta == TAG_STRING && tb == TAG_STRING {
+            if !strings_equal(input_a, na, input_b, nb) {
+                out.push(DiffEntry {
+                    kind: DIFF_CHANGED,
+                    path: task.path,
+                });
+            }
+        } else if ta == TAG_NUMBER && tb == TAG_NUMBER {
+            let raw_a = if na.start <= na.end && na.end <= input_a.len() {
+                &input_a[na.start..na.end]
+            } else {
+                &[]
+            };
+            let raw_b = if nb.start <= nb.end && nb.end <= input_b.len() {
+                &input_b[nb.start..nb.end]
+            } else {
+                &[]
+            };
+            if !numbers_equal(raw_a, raw_b) {
+                out.push(DiffEntry {
+                    kind: DIFF_CHANGED,
+                    path: task.path,
+                });
+            }
+        } else if ta == TAG_ARRAY_START && tb == TAG_ARRAY_START {
+            diff_arrays(nodes_a, nodes_b, task.idx_a, task.idx_b, task.path.as_slice(), &mut work);
+        } else if ta == TAG_OBJECT_START && tb == TAG_OBJECT_START {
+            diff_objects(
+                input_a,
+                nodes_a,
+                input_b,
+                nodes_b,
+                task.idx_a,
+                task.idx_b,
+                task.path.as_slice(),
+                &mut work,
+            );
+        } else {
+            out.push(DiffEntry {
+                kind: DIFF_CHANGED,
+                path: task.path,
+            });
+        }
+    }
+    out
+}
+
+#[total]
+fn hex_nibble(n: u8) -> u8 {
+    let v = n & 0x0F;
+    if v < 10 {
+        b'0' + v
+    } else {
+        b'a' + (v - 10)
+    }
+}
+
+#[total]
+fn push_json_escaped_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b'"');
+    let len = bytes.len();
+    let mut i: usize = 0;
+    while i < len {
+        let b = bytes[i];
+        if b == b'"' {
+            out.extend_from_slice(b"\\\"");
+        } else if b == b'\\' {
+            out.extend_from_slice(b"\\\\");
+        } else if b == 0x08 {
+            out.extend_from_slice(b"\\b");
+        } else if b == 0x0C {
+            out.extend_from_slice(b"\\f");
+        } else if b == b'\n' {
+            out.extend_from_slice(b"\\n");
+        } else if b == b'\r' {
+            out.extend_from_slice(b"\\r");
+        } else if b == b'\t' {
+            out.extend_from_slice(b"\\t");
+        } else if b < 0x20 {
+            out.extend_from_slice(b"\\u00");
+            out.push(hex_nibble(b >> 4));
+            out.push(hex_nibble(b & 0x0F));
+        } else {
+            out.push(b);
+        }
+        i += 1;
+    }
+    out.push(b'"');
+}
+
+/// Formats `entries` as a compact valid JSON array `[{"op":"add"|"remove"|"replace","path":"..."}]`.
+#[total]
+pub fn format_diff_json(entries: &[DiffEntry]) -> Vec<u8> {
+    let n = entries.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n.saturating_mul(32).saturating_add(2));
+    out.push(b'[');
+    let mut i: usize = 0;
+    while i < n {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"op\":\"");
+        let kind = entries[i].kind;
+        if kind == DIFF_ADDED {
+            out.extend_from_slice(b"add");
+        } else if kind == DIFF_REMOVED {
+            out.extend_from_slice(b"remove");
+        } else {
+            out.extend_from_slice(b"replace");
+        }
+        out.extend_from_slice(b"\",\"path\":");
+        push_json_escaped_string(&mut out, entries[i].path.as_slice());
+        out.push(b'}');
+        i += 1;
+    }
+    out.push(b']');
+    out
+}

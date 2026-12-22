@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import struct
 import sys
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 __all__ = [
     "VERSION",
@@ -38,6 +40,11 @@ __all__ = [
     "ERR_INVALID_POINTER",
     "ERR_NULL_POINTER",
     "ERR_NOT_FOUND",
+    "ERR_DUPLICATE_KEY",
+    "OPT_REJECT_DUPLICATE_KEYS",
+    "DIFF_ADDED",
+    "DIFF_REMOVED",
+    "DIFF_CHANGED",
     "RatJsonError",
     "RatJsonNode",
     "Document",
@@ -48,9 +55,12 @@ __all__ = [
     "unescape",
     "loads",
     "fmt",
+    "diff",
+    "parse_i64",
+    "parse_f64",
 ]
 
-VERSION = 0x000100
+VERSION = 0x000300
 
 TAG_NULL = 0
 TAG_FALSE = 1
@@ -81,6 +91,13 @@ ERR_NODE_LIMIT = 11
 ERR_INVALID_POINTER = 12
 ERR_NULL_POINTER = 13
 ERR_NOT_FOUND = 14
+ERR_DUPLICATE_KEY = 15
+
+OPT_REJECT_DUPLICATE_KEYS = 1
+
+DIFF_ADDED = 1
+DIFF_REMOVED = 2
+DIFF_CHANGED = 3
 
 _ERROR_MESSAGES = {
     ERR_OK: "ok",
@@ -98,6 +115,7 @@ _ERROR_MESSAGES = {
     ERR_INVALID_POINTER: "invalid JSON pointer",
     ERR_NULL_POINTER: "null pointer with non-zero length",
     ERR_NOT_FOUND: "JSON pointer target not found",
+    ERR_DUPLICATE_KEY: "duplicate key in object",
 }
 
 _FRAME_ARRAY = 0
@@ -236,6 +254,63 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.ratjson_buf_free.argtypes = [c_void_p]
     lib.ratjson_buf_free.restype = None
 
+    lib.ratjson_validate_with_options.argtypes = [
+        c_void_p,
+        c_size_t,
+        c_size_t,
+        c_size_t,
+        c_uint32,
+        ctypes.POINTER(c_size_t),
+    ]
+    lib.ratjson_validate_with_options.restype = c_uint32
+
+    lib.ratjson_parse_with_options.argtypes = [
+        c_void_p,
+        c_size_t,
+        c_size_t,
+        c_size_t,
+        c_uint32,
+        ctypes.POINTER(c_uint32),
+        ctypes.POINTER(c_size_t),
+    ]
+    lib.ratjson_parse_with_options.restype = c_void_p
+
+    lib.ratjson_query_many.argtypes = [
+        c_void_p,
+        c_void_p,
+        c_size_t,
+        ctypes.POINTER(c_void_p),
+        ctypes.POINTER(c_size_t),
+        c_size_t,
+        ctypes.POINTER(c_size_t),
+        ctypes.POINTER(c_uint32),
+    ]
+    lib.ratjson_query_many.restype = c_uint32
+
+    lib.ratjson_diff.argtypes = [
+        c_void_p,
+        c_size_t,
+        c_void_p,
+        c_size_t,
+        ctypes.POINTER(c_uint32),
+        ctypes.POINTER(c_void_p),
+    ]
+    lib.ratjson_diff.restype = c_uint32
+
+    lib.ratjson_parse_i64.argtypes = [
+        c_void_p,
+        c_size_t,
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.ratjson_parse_i64.restype = c_uint32
+
+    lib.ratjson_parse_f64.argtypes = [
+        c_void_p,
+        c_size_t,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.ratjson_parse_f64.restype = c_uint32
+
     return lib
 
 
@@ -257,6 +332,15 @@ def _to_bytes(data: bytes | bytearray | str) -> bytes:
     if isinstance(data, str):
         return data.encode("utf-8")
     raise TypeError(f"Expected bytes, bytearray, or str, got {type(data).__name__}")
+
+
+def _build_options(max_depth: int, max_nodes: int, reject_duplicate_keys: bool) -> tuple[int, int, int]:
+    if max_depth < 0:
+        raise ValueError("max_depth must be non-negative")
+    if max_nodes < 0:
+        raise ValueError("max_nodes must be non-negative")
+    flags = OPT_REJECT_DUPLICATE_KEYS if reject_duplicate_keys else 0
+    return max_depth, max_nodes, flags
 
 
 def _buf_arg(data: bytes) -> tuple[bytes | None, int]:
@@ -398,6 +482,67 @@ class Document:
         """Query an RFC 6901 JSON Pointer and materialize only the matched subtree."""
         idx = self._query_pointer(pointer)
         return self.to_python(idx)
+
+    def get_many(
+        self,
+        pointers: Sequence[str | bytes | bytearray],
+        allow_missing: bool = False,
+    ) -> list[Any]:
+        """Query multiple RFC 6901 JSON Pointers in a single FFI call."""
+        doc = self._require_open()
+        ptr_list = list(pointers)
+        count = len(ptr_list)
+        if count == 0:
+            return []
+
+        data_arg, data_len = _buf_arg(self._data)
+        ptrs_arr = (ctypes.c_void_p * count)()
+        lens_arr = (ctypes.c_size_t * count)()
+        out_indices = (ctypes.c_size_t * count)()
+        out_codes = (ctypes.c_uint32 * count)()
+        # Keep temporary C buffers alive for the duration of the FFI call.
+        keepalive: list[Any] = []
+        for i, ptr in enumerate(ptr_list):
+            raw_ptr = _to_bytes(ptr)
+            p_len = len(raw_ptr)
+            lens_arr[i] = p_len
+            if p_len == 0:
+                ptrs_arr[i] = None
+            else:
+                buf = ctypes.create_string_buffer(raw_ptr, p_len)
+                keepalive.append(buf)
+                ptrs_arr[i] = ctypes.addressof(buf)
+
+        err = int(
+            self._lib.ratjson_query_many(
+                doc,
+                data_arg,
+                data_len,
+                ptrs_arr,
+                lens_arr,
+                count,
+                out_indices,
+                out_codes,
+            )
+        )
+        if err != ERR_OK:
+            raise RatJsonError(err, 0)
+
+        results: list[Any] = []
+        for i in range(count):
+            code = int(out_codes[i])
+            if code == ERR_OK:
+                idx = int(out_indices[i])
+                if idx >= self._node_count:
+                    raise IndexError(
+                        f"node index {idx} out of range (node_count={self._node_count})"
+                    )
+                results.append(self.to_python(idx))
+            elif allow_missing and code == ERR_NOT_FOUND:
+                results.append(None)
+            else:
+                raise RatJsonError(code, 0)
+        return results
 
     def get_raw(self, pointer: str | bytes | bytearray) -> bytes:
         """Query an RFC 6901 JSON Pointer and return raw JSON bytes for the node."""
@@ -549,33 +694,57 @@ class Document:
 
 
 def version(lib_path: str | os.PathLike[str] | None = None) -> int:
-    """Return the packed ABI version (0x00MMmm / 0x000100)."""
+    """Return the packed ABI version (0x00MMmm / 0x000300)."""
     return int(_get_lib(lib_path).ratjson_version())
 
 
 def validate(
     data: bytes | bytearray | str,
     lib_path: str | os.PathLike[str] | None = None,
+    *,
+    max_depth: int = 0,
+    max_nodes: int = 0,
+    reject_duplicate_keys: bool = False,
 ) -> bool:
     """Validate UTF-8 RFC 8259 JSON without constructing a tape."""
+    depth, nodes, flags = _build_options(max_depth, max_nodes, reject_duplicate_keys)
     lib = _get_lib(lib_path)
     raw = _to_bytes(data)
     ptr, length = _buf_arg(raw)
     err_offset = ctypes.c_size_t(0)
-    code = int(lib.ratjson_validate(ptr, length, ctypes.byref(err_offset)))
+    if depth == 0 and nodes == 0 and flags == 0:
+        code = int(lib.ratjson_validate(ptr, length, ctypes.byref(err_offset)))
+    else:
+        code = int(
+            lib.ratjson_validate_with_options(
+                ptr, length, depth, nodes, flags, ctypes.byref(err_offset)
+            )
+        )
     return code == ERR_OK
 
 
 def validate_or_raise(
     data: bytes | bytearray | str,
     lib_path: str | os.PathLike[str] | None = None,
+    *,
+    max_depth: int = 0,
+    max_nodes: int = 0,
+    reject_duplicate_keys: bool = False,
 ) -> None:
     """Validate UTF-8 RFC 8259 JSON, raising RatJsonError on invalid input."""
+    depth, nodes, flags = _build_options(max_depth, max_nodes, reject_duplicate_keys)
     lib = _get_lib(lib_path)
     raw = _to_bytes(data)
     ptr, length = _buf_arg(raw)
     err_offset = ctypes.c_size_t(0)
-    code = int(lib.ratjson_validate(ptr, length, ctypes.byref(err_offset)))
+    if depth == 0 and nodes == 0 and flags == 0:
+        code = int(lib.ratjson_validate(ptr, length, ctypes.byref(err_offset)))
+    else:
+        code = int(
+            lib.ratjson_validate_with_options(
+                ptr, length, depth, nodes, flags, ctypes.byref(err_offset)
+            )
+        )
     if code != ERR_OK:
         raise RatJsonError(code, int(err_offset.value))
 
@@ -583,14 +752,30 @@ def validate_or_raise(
 def parse(
     data: bytes | bytearray | str,
     lib_path: str | os.PathLike[str] | None = None,
+    *,
+    max_depth: int = 0,
+    max_nodes: int = 0,
+    reject_duplicate_keys: bool = False,
 ) -> Document:
     """Parse UTF-8 RFC 8259 JSON into a Document retaining the input bytes."""
+    depth, nodes, flags = _build_options(max_depth, max_nodes, reject_duplicate_keys)
     lib = _get_lib(lib_path)
     raw = _to_bytes(data)
     ptr, length = _buf_arg(raw)
     err_code = ctypes.c_uint32(0)
     err_offset = ctypes.c_size_t(0)
-    doc = lib.ratjson_parse(ptr, length, ctypes.byref(err_code), ctypes.byref(err_offset))
+    if depth == 0 and nodes == 0 and flags == 0:
+        doc = lib.ratjson_parse(ptr, length, ctypes.byref(err_code), ctypes.byref(err_offset))
+    else:
+        doc = lib.ratjson_parse_with_options(
+            ptr,
+            length,
+            depth,
+            nodes,
+            flags,
+            ctypes.byref(err_code),
+            ctypes.byref(err_offset),
+        )
     if not doc:
         code = int(err_code.value)
         if code == ERR_OK:
@@ -611,9 +796,19 @@ def unescape(
 def loads(
     data: bytes | bytearray | str,
     lib_path: str | os.PathLike[str] | None = None,
+    *,
+    max_depth: int = 0,
+    max_nodes: int = 0,
+    reject_duplicate_keys: bool = False,
 ) -> Any:
     """Parse UTF-8 JSON and materialize the entire document into Python objects."""
-    with parse(data, lib_path=lib_path) as doc:
+    with parse(
+        data,
+        lib_path=lib_path,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        reject_duplicate_keys=reject_duplicate_keys,
+    ) as doc:
         return doc.to_python(0)
 
 
@@ -621,7 +816,75 @@ def fmt(
     data: bytes | bytearray | str,
     indent: int = 0,
     lib_path: str | os.PathLike[str] | None = None,
+    *,
+    max_depth: int = 0,
+    max_nodes: int = 0,
+    reject_duplicate_keys: bool = False,
 ) -> bytes:
     """Parse and reformat JSON as compact (indent=0) or pretty-printed bytes."""
-    with parse(data, lib_path=lib_path) as doc:
+    with parse(
+        data,
+        lib_path=lib_path,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        reject_duplicate_keys=reject_duplicate_keys,
+    ) as doc:
         return doc.fmt(0, indent=indent)
+
+
+def diff(
+    a: bytes | bytearray | str,
+    b: bytes | bytearray | str,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> list[dict[str, str]]:
+    """Compute structural JSON diff between a and b as [{"op": ..., "path": ...}]."""
+    lib = _get_lib(lib_path)
+    raw_a = _to_bytes(a)
+    raw_b = _to_bytes(b)
+    ptr_a, len_a = _buf_arg(raw_a)
+    ptr_b, len_b = _buf_arg(raw_b)
+    is_equal = ctypes.c_uint32(0)
+    out_buf = ctypes.c_void_p()
+    err = int(
+        lib.ratjson_diff(
+            ptr_a, len_a, ptr_b, len_b, ctypes.byref(is_equal), ctypes.byref(out_buf)
+        )
+    )
+    if err != ERR_OK:
+        if out_buf.value:
+            lib.ratjson_buf_free(out_buf.value)
+        raise RatJsonError(err, 0)
+    payload = _consume_buf(lib, out_buf)
+    if is_equal.value:
+        return []
+    return json.loads(payload.decode("utf-8"))
+
+
+def parse_i64(
+    raw: bytes | bytearray | str,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> int:
+    """Parse a JSON integer token into a signed 64-bit integer."""
+    lib = _get_lib(lib_path)
+    raw_bytes = _to_bytes(raw)
+    ptr, length = _buf_arg(raw_bytes)
+    out_val = ctypes.c_int64(0)
+    err = int(lib.ratjson_parse_i64(ptr, length, ctypes.byref(out_val)))
+    if err != ERR_OK:
+        raise RatJsonError(err, 0)
+    return int(out_val.value)
+
+
+def parse_f64(
+    raw: bytes | bytearray | str,
+    lib_path: str | os.PathLike[str] | None = None,
+) -> float:
+    """Parse a JSON number token into an IEEE 754 float64."""
+    lib = _get_lib(lib_path)
+    raw_bytes = _to_bytes(raw)
+    ptr, length = _buf_arg(raw_bytes)
+    out_val = ctypes.c_double(0.0)
+    err = int(lib.ratjson_parse_f64(ptr, length, ctypes.byref(out_val)))
+    if err != ERR_OK:
+        raise RatJsonError(err, 0)
+    return float(out_val.value)

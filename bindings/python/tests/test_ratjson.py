@@ -13,7 +13,12 @@ import ratjson
 class TestRatJson(unittest.TestCase):
     def test_version_and_abi_layout(self) -> None:
         self.assertEqual(ratjson.version(), ratjson.VERSION)
-        self.assertEqual(ratjson.version(), 0x000100)
+        self.assertEqual(ratjson.version(), 0x000300)
+        self.assertEqual(ratjson.ERR_DUPLICATE_KEY, 15)
+        self.assertEqual(ratjson.OPT_REJECT_DUPLICATE_KEYS, 1)
+        self.assertEqual(ratjson.DIFF_ADDED, 1)
+        self.assertEqual(ratjson.DIFF_REMOVED, 2)
+        self.assertEqual(ratjson.DIFF_CHANGED, 3)
         if ctypes.sizeof(ctypes.c_size_t) == 8:
             self.assertEqual(ctypes.sizeof(ratjson.RatJsonNode), 32)
 
@@ -204,6 +209,131 @@ class TestRatJson(unittest.TestCase):
             children = list(doc.iter_children(0))
             self.assertEqual(len(children), 3)
             self.assertEqual([doc.to_python(i) for i in children], [[1, 2], 3, {"a": 4}])
+
+    def test_reject_duplicate_keys(self) -> None:
+        dup_direct = b'{"a": 1, "a": 2}'
+        dup_escaped = rb'{"a": 1, "\u0061": 2}'
+        nested_same = b'{"a": {"a": 1}, "b": {"a": 2}}'
+
+        self.assertTrue(ratjson.validate(dup_direct))
+        self.assertTrue(ratjson.validate(dup_escaped))
+        self.assertFalse(ratjson.validate(dup_direct, reject_duplicate_keys=True))
+        self.assertFalse(ratjson.validate(dup_escaped, reject_duplicate_keys=True))
+        self.assertTrue(ratjson.validate(nested_same, reject_duplicate_keys=True))
+        self.assertEqual(
+            ratjson.loads(nested_same, reject_duplicate_keys=True),
+            {"a": {"a": 1}, "b": {"a": 2}},
+        )
+
+        for payload in (dup_direct, dup_escaped):
+            with self.assertRaises(ratjson.RatJsonError) as val_ctx:
+                ratjson.validate_or_raise(payload, reject_duplicate_keys=True)
+            self.assertEqual(val_ctx.exception.code, ratjson.ERR_DUPLICATE_KEY)
+            self.assertGreater(val_ctx.exception.offset, 0)
+
+            with self.assertRaises(ratjson.RatJsonError) as parse_ctx:
+                ratjson.parse(payload, reject_duplicate_keys=True)
+            self.assertEqual(parse_ctx.exception.code, ratjson.ERR_DUPLICATE_KEY)
+            self.assertGreater(parse_ctx.exception.offset, 0)
+
+            with self.assertRaises(ratjson.RatJsonError) as loads_ctx:
+                ratjson.loads(payload, reject_duplicate_keys=True)
+            self.assertEqual(loads_ctx.exception.code, ratjson.ERR_DUPLICATE_KEY)
+
+            with self.assertRaises(ratjson.RatJsonError) as fmt_ctx:
+                ratjson.fmt(payload, indent=0, reject_duplicate_keys=True)
+            self.assertEqual(fmt_ctx.exception.code, ratjson.ERR_DUPLICATE_KEY)
+
+    def test_max_depth_and_max_nodes_options(self) -> None:
+        deep = b"[[[1]]]"
+        self.assertFalse(ratjson.validate(deep, max_depth=2))
+        self.assertTrue(ratjson.validate(deep, max_depth=3))
+        self.assertTrue(ratjson.validate(deep, max_depth=0))
+        with self.assertRaises(ratjson.RatJsonError) as depth_ctx:
+            ratjson.validate_or_raise(deep, max_depth=2)
+        self.assertEqual(depth_ctx.exception.code, ratjson.ERR_DEPTH_LIMIT)
+        with self.assertRaises(ratjson.RatJsonError) as parse_depth_ctx:
+            ratjson.parse(deep, max_depth=2)
+        self.assertEqual(parse_depth_ctx.exception.code, ratjson.ERR_DEPTH_LIMIT)
+        self.assertEqual(ratjson.loads(deep, max_depth=3), [[[1]]])
+        self.assertEqual(ratjson.fmt(deep, max_depth=3), deep)
+
+        arr = b"[1, 2, 3]"
+        self.assertFalse(ratjson.validate(arr, max_nodes=3))
+        self.assertTrue(ratjson.validate(arr, max_nodes=10))
+        with self.assertRaises(ratjson.RatJsonError) as nodes_ctx:
+            ratjson.parse(arr, max_nodes=3)
+        self.assertEqual(nodes_ctx.exception.code, ratjson.ERR_NODE_LIMIT)
+
+        with self.assertRaises(ValueError):
+            ratjson.validate(b"1", max_depth=-1)
+        with self.assertRaises(ValueError):
+            ratjson.parse(b"1", max_nodes=-1)
+
+    def test_get_many(self) -> None:
+        payload = '{"a/b": [10, {"c~d": "hi\\n!"}], "k": true, "cn": "你好"}'.encode("utf-8")
+        with ratjson.parse(payload) as doc:
+            self.assertEqual(doc.get_many([]), [])
+            self.assertEqual(
+                doc.get_many(["", b"/a~1b/0", "/a~1b/1/c~0d", "/k", "/cn"]),
+                [json.loads(payload), 10, "hi\n!", True, "你好"],
+            )
+            with self.assertRaises(ratjson.RatJsonError) as miss_ctx:
+                doc.get_many(["/k", "/missing"])
+            self.assertEqual(miss_ctx.exception.code, ratjson.ERR_NOT_FOUND)
+
+            self.assertEqual(
+                doc.get_many(["/k", "/missing", "/a~1b/9"], allow_missing=True),
+                [True, None, None],
+            )
+            with self.assertRaises(ratjson.RatJsonError) as bad_ctx:
+                doc.get_many(["relative"], allow_missing=True)
+            self.assertEqual(bad_ctx.exception.code, ratjson.ERR_INVALID_POINTER)
+
+        with self.assertRaises(ValueError):
+            doc.get_many(["/k"])
+
+    def test_diff(self) -> None:
+        self.assertEqual(
+            ratjson.diff('{"b": 1, "a": "\\u0061", "z": -0}', b'{ "a" : "a", "b": 1.0, "z": 0 }'),
+            [],
+        )
+        changes = ratjson.diff(
+            bytearray(b'{"keep": 1, "rm": 2, "chg": "old", "arr": [1, 2], "a/b~c": 3}'),
+            b'{"keep": 1, "add": 4, "chg": "new", "arr": [1, 9, 3], "a/b~c": 5}',
+        )
+        by_path = {(entry["op"], entry["path"]) for entry in changes}
+        self.assertIn(("add", "/add"), by_path)
+        self.assertIn(("remove", "/rm"), by_path)
+        self.assertIn(("replace", "/chg"), by_path)
+        self.assertIn(("replace", "/arr/1"), by_path)
+        self.assertIn(("add", "/arr/2"), by_path)
+        self.assertIn(("replace", "/a~1b~0c"), by_path)
+
+        with self.assertRaises(ratjson.RatJsonError):
+            ratjson.diff(b"{bad", b"{}")
+        with self.assertRaises(ratjson.RatJsonError):
+            ratjson.diff(b"{}", b"[")
+
+    def test_parse_i64_and_parse_f64(self) -> None:
+        self.assertEqual(ratjson.parse_i64("0"), 0)
+        self.assertEqual(ratjson.parse_i64(b"-0"), 0)
+        self.assertEqual(ratjson.parse_i64(bytearray(b"-123")), -123)
+        self.assertEqual(ratjson.parse_i64("9223372036854775807"), 9223372036854775807)
+        self.assertEqual(ratjson.parse_i64("-9223372036854775808"), -9223372036854775808)
+
+        for bad_int in (b"9223372036854775808", b"-9223372036854775809", b"1.5", b"abc", b""):
+            with self.assertRaises(ratjson.RatJsonError, msg=repr(bad_int)):
+                ratjson.parse_i64(bad_int)
+
+        self.assertEqual(ratjson.parse_f64("0"), 0.0)
+        self.assertAlmostEqual(ratjson.parse_f64(b"3.14159"), 3.14159)
+        self.assertAlmostEqual(ratjson.parse_f64(bytearray(b"-2.5e-3")), -0.0025)
+        self.assertEqual(ratjson.parse_f64("42"), 42.0)
+
+        for bad_flt in (b"abc", b"", b"1e400"):
+            with self.assertRaises(ratjson.RatJsonError, msg=repr(bad_flt)):
+                ratjson.parse_f64(bad_flt)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 //! Command-line argument parsing for `ratjson`.
 
-pub const VERSION_TEXT: &str = "ratjson 0.1.0\n";
+use json_core::ParseOptions;
+
+pub const VERSION_TEXT: &str = "ratjson 0.3.0\n";
 pub const DEFAULT_PRETTY_INDENT: usize = 2;
 pub const MAX_PRETTY_INDENT: usize = 64;
 pub const DEFAULT_BENCH_ITERS: usize = 10;
@@ -27,18 +29,42 @@ pub enum CliAction {
     Version,
     Validate {
         input: String,
+        opts: ParseOptions,
     },
     Fmt {
         input: String,
         pretty_indent: Option<usize>,
+        opts: ParseOptions,
     },
     Get {
         raw: bool,
         path: String,
         input: String,
+        opts: ParseOptions,
+    },
+    GetMany {
+        raw: bool,
+        pointers: Vec<String>,
+        input: String,
+        opts: ParseOptions,
     },
     Stats {
         input: String,
+        opts: ParseOptions,
+    },
+    ValidateJsonl {
+        input: String,
+        opts: ParseOptions,
+    },
+    Stream {
+        pointer: Option<String>,
+        raw: bool,
+        input: String,
+        opts: ParseOptions,
+    },
+    Diff {
+        file_a: String,
+        file_b: String,
     },
     Bench {
         input: String,
@@ -48,7 +74,7 @@ pub enum CliAction {
 }
 
 pub fn help_text() -> &'static str {
-    "Usage:\n  ratjson validate <file|->\n  ratjson fmt [--pretty [N]] <file|->\n  ratjson get [--raw] <path> <file|->\n  ratjson stats <file|->\n  ratjson bench [--iters N] [--mode validate|parse|fmt] <file>\n  ratjson --help | -h\n  ratjson --version | -V\n"
+    "Usage:\n  ratjson validate [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson fmt [--pretty [N]] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson get [--raw] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <path> <file|->\n  ratjson get [--raw] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] -p <ptr> [-p <ptr> ...] <file|->\n  ratjson stats [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson validate-jsonl [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson stream [--pointer <ptr>] [--raw] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson diff <file_a> <file_b>\n  ratjson bench [--iters N] [--mode validate|parse|fmt] <file>\n  ratjson --help | -h\n  ratjson --version | -V\n"
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -104,41 +130,38 @@ fn take_value<'a>(
     Ok(args[*idx].as_str())
 }
 
-fn parse_validate(args: &[String]) -> Result<CliAction, String> {
-    let mut input: Option<String> = None;
-    let mut positional_only = false;
-    let mut i: usize = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if !positional_only && arg == "--" {
-            positional_only = true;
-            i += 1;
-            continue;
+fn try_parse_parse_opt<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+    inline: Option<&'a str>,
+    opts: &mut ParseOptions,
+) -> Result<bool, String> {
+    if flag == "--no-duplicate-keys" {
+        if inline.is_some() {
+            return Err(String::from(
+                "option --no-duplicate-keys does not accept a value",
+            ));
         }
-        if !positional_only && (arg == "-h" || arg == "--help") {
-            return Ok(CliAction::Help);
-        }
-        if !positional_only && arg.starts_with('-') && arg != "-" {
-            return Err(format!("unknown option for validate: '{arg}'"));
-        }
-        if input.is_some() {
-            return Err(format!("unexpected extra argument for validate: '{arg}'"));
-        }
-        if arg.is_empty() {
-            return Err(String::from("input path must not be empty"));
-        }
-        input = Some(String::from(arg));
-        i += 1;
+        opts.reject_duplicate_keys = true;
+        return Ok(true);
     }
-    match input {
-        Some(path) => Ok(CliAction::Validate { input: path }),
-        None => Err(String::from("missing input path for validate")),
+    if flag == "--max-depth" {
+        let val = take_value(args, idx, inline, flag)?;
+        opts.max_depth = parse_strict_usize(val, "--max-depth")?;
+        return Ok(true);
     }
+    if flag == "--max-nodes" {
+        let val = take_value(args, idx, inline, flag)?;
+        opts.max_nodes = parse_strict_usize(val, "--max-nodes")?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
-fn parse_fmt(args: &[String]) -> Result<CliAction, String> {
+fn parse_validate(args: &[String]) -> Result<CliAction, String> {
     let mut input: Option<String> = None;
-    let mut pretty_indent: Option<usize> = None;
+    let mut opts = ParseOptions::default_options();
     let mut positional_only = false;
     let mut i: usize = 0;
     while i < args.len() {
@@ -155,6 +178,54 @@ fn parse_fmt(args: &[String]) -> Result<CliAction, String> {
                     return Err(format!("option {flag} does not accept a value"));
                 }
                 return Ok(CliAction::Help);
+            }
+            if try_parse_parse_opt(args, &mut i, flag, inline, &mut opts)? {
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                return Err(format!("unknown option for validate: '{arg}'"));
+            }
+        }
+        if input.is_some() {
+            return Err(format!("unexpected extra argument for validate: '{arg}'"));
+        }
+        if arg.is_empty() {
+            return Err(String::from("input path must not be empty"));
+        }
+        input = Some(String::from(arg));
+        i += 1;
+    }
+    match input {
+        Some(path) => Ok(CliAction::Validate { input: path, opts }),
+        None => Err(String::from("missing input path for validate")),
+    }
+}
+
+fn parse_fmt(args: &[String]) -> Result<CliAction, String> {
+    let mut input: Option<String> = None;
+    let mut pretty_indent: Option<usize> = None;
+    let mut opts = ParseOptions::default_options();
+    let mut positional_only = false;
+    let mut i: usize = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        if !positional_only {
+            let (flag, inline) = split_long_option(arg);
+            if flag == "-h" || flag == "--help" {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                return Ok(CliAction::Help);
+            }
+            if try_parse_parse_opt(args, &mut i, flag, inline, &mut opts)? {
+                i += 1;
+                continue;
             }
             if flag == "--pretty" {
                 if let Some(v) = inline {
@@ -198,6 +269,7 @@ fn parse_fmt(args: &[String]) -> Result<CliAction, String> {
         Some(path) => Ok(CliAction::Fmt {
             input: path,
             pretty_indent,
+            opts,
         }),
         None => Err(String::from("missing input path for fmt")),
     }
@@ -205,8 +277,10 @@ fn parse_fmt(args: &[String]) -> Result<CliAction, String> {
 
 fn parse_get(args: &[String]) -> Result<CliAction, String> {
     let mut raw = false;
-    let mut path: Option<String> = None;
-    let mut input: Option<String> = None;
+    let mut pointers: Vec<String> = Vec::new();
+    let mut pos1: Option<String> = None;
+    let mut pos2: Option<String> = None;
+    let mut opts = ParseOptions::default_options();
     let mut positional_only = false;
     let mut i: usize = 0;
     while i < args.len() {
@@ -232,39 +306,73 @@ fn parse_get(args: &[String]) -> Result<CliAction, String> {
                 i += 1;
                 continue;
             }
+            if flag == "-p" || flag == "--pointer" {
+                let val = take_value(args, &mut i, inline, flag)?;
+                pointers.push(String::from(val));
+                i += 1;
+                continue;
+            }
+            if try_parse_parse_opt(args, &mut i, flag, inline, &mut opts)? {
+                i += 1;
+                continue;
+            }
             if arg.starts_with('-') && arg != "-" {
                 return Err(format!("unknown option for get: '{arg}'"));
             }
         }
-        if path.is_none() {
-            path = Some(String::from(arg));
-        } else if input.is_none() {
-            if arg.is_empty() {
-                return Err(String::from("input path must not be empty"));
-            }
-            input = Some(String::from(arg));
+        if pos1.is_none() {
+            pos1 = Some(String::from(arg));
+        } else if pos2.is_none() {
+            pos2 = Some(String::from(arg));
         } else {
             return Err(format!("unexpected extra argument for get: '{arg}'"));
         }
         i += 1;
     }
-    let query = match path {
+    if !pointers.is_empty() {
+        if let Some(extra) = pos2 {
+            return Err(format!("unexpected extra argument for get: '{extra}'"));
+        }
+        let file = match pos1 {
+            Some(f) => {
+                if f.is_empty() {
+                    return Err(String::from("input path must not be empty"));
+                }
+                f
+            }
+            None => return Err(String::from("missing input path for get")),
+        };
+        return Ok(CliAction::GetMany {
+            raw,
+            pointers,
+            input: file,
+            opts,
+        });
+    }
+    let query = match pos1 {
         Some(p) => p,
         None => return Err(String::from("missing query path for get")),
     };
-    let file = match input {
-        Some(f) => f,
+    let file = match pos2 {
+        Some(f) => {
+            if f.is_empty() {
+                return Err(String::from("input path must not be empty"));
+            }
+            f
+        }
         None => return Err(String::from("missing input path for get")),
     };
     Ok(CliAction::Get {
         raw,
         path: query,
         input: file,
+        opts,
     })
 }
 
 fn parse_stats(args: &[String]) -> Result<CliAction, String> {
     let mut input: Option<String> = None;
+    let mut opts = ParseOptions::default_options();
     let mut positional_only = false;
     let mut i: usize = 0;
     while i < args.len() {
@@ -274,11 +382,21 @@ fn parse_stats(args: &[String]) -> Result<CliAction, String> {
             i += 1;
             continue;
         }
-        if !positional_only && (arg == "-h" || arg == "--help") {
-            return Ok(CliAction::Help);
-        }
-        if !positional_only && arg.starts_with('-') && arg != "-" {
-            return Err(format!("unknown option for stats: '{arg}'"));
+        if !positional_only {
+            let (flag, inline) = split_long_option(arg);
+            if flag == "-h" || flag == "--help" {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                return Ok(CliAction::Help);
+            }
+            if try_parse_parse_opt(args, &mut i, flag, inline, &mut opts)? {
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                return Err(format!("unknown option for stats: '{arg}'"));
+            }
         }
         if input.is_some() {
             return Err(format!("unexpected extra argument for stats: '{arg}'"));
@@ -290,9 +408,171 @@ fn parse_stats(args: &[String]) -> Result<CliAction, String> {
         i += 1;
     }
     match input {
-        Some(path) => Ok(CliAction::Stats { input: path }),
+        Some(path) => Ok(CliAction::Stats { input: path, opts }),
         None => Err(String::from("missing input path for stats")),
     }
+}
+
+fn parse_validate_jsonl(args: &[String]) -> Result<CliAction, String> {
+    let mut input: Option<String> = None;
+    let mut opts = ParseOptions::default_options();
+    let mut positional_only = false;
+    let mut i: usize = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        if !positional_only {
+            let (flag, inline) = split_long_option(arg);
+            if flag == "-h" || flag == "--help" {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                return Ok(CliAction::Help);
+            }
+            if try_parse_parse_opt(args, &mut i, flag, inline, &mut opts)? {
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                return Err(format!("unknown option for validate-jsonl: '{arg}'"));
+            }
+        }
+        if input.is_some() {
+            return Err(format!(
+                "unexpected extra argument for validate-jsonl: '{arg}'"
+            ));
+        }
+        if arg.is_empty() {
+            return Err(String::from("input path must not be empty"));
+        }
+        input = Some(String::from(arg));
+        i += 1;
+    }
+    match input {
+        Some(path) => Ok(CliAction::ValidateJsonl { input: path, opts }),
+        None => Err(String::from("missing input path for validate-jsonl")),
+    }
+}
+
+fn parse_stream(args: &[String]) -> Result<CliAction, String> {
+    let mut pointer: Option<String> = None;
+    let mut raw = false;
+    let mut input: Option<String> = None;
+    let mut opts = ParseOptions::default_options();
+    let mut positional_only = false;
+    let mut i: usize = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        if !positional_only {
+            let (flag, inline) = split_long_option(arg);
+            if flag == "-h" || flag == "--help" {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                return Ok(CliAction::Help);
+            }
+            if flag == "--raw" {
+                if inline.is_some() {
+                    return Err(String::from("option --raw does not accept a value"));
+                }
+                raw = true;
+                i += 1;
+                continue;
+            }
+            if flag == "-p" || flag == "--pointer" {
+                if pointer.is_some() {
+                    return Err(String::from("duplicate --pointer option for stream"));
+                }
+                let val = take_value(args, &mut i, inline, flag)?;
+                pointer = Some(String::from(val));
+                i += 1;
+                continue;
+            }
+            if try_parse_parse_opt(args, &mut i, flag, inline, &mut opts)? {
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                return Err(format!("unknown option for stream: '{arg}'"));
+            }
+        }
+        if input.is_some() {
+            return Err(format!("unexpected extra argument for stream: '{arg}'"));
+        }
+        if arg.is_empty() {
+            return Err(String::from("input path must not be empty"));
+        }
+        input = Some(String::from(arg));
+        i += 1;
+    }
+    match input {
+        Some(path) => Ok(CliAction::Stream {
+            pointer,
+            raw,
+            input: path,
+            opts,
+        }),
+        None => Err(String::from("missing input path for stream")),
+    }
+}
+
+fn parse_diff(args: &[String]) -> Result<CliAction, String> {
+    let mut file_a: Option<String> = None;
+    let mut file_b: Option<String> = None;
+    let mut positional_only = false;
+    let mut i: usize = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        if !positional_only {
+            let (flag, inline) = split_long_option(arg);
+            if flag == "-h" || flag == "--help" {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                return Ok(CliAction::Help);
+            }
+            if arg.starts_with('-') && arg != "-" {
+                return Err(format!("unknown option for diff: '{arg}'"));
+            }
+        }
+        if arg.is_empty() {
+            return Err(String::from("input path must not be empty"));
+        }
+        if file_a.is_none() {
+            file_a = Some(String::from(arg));
+        } else if file_b.is_none() {
+            file_b = Some(String::from(arg));
+        } else {
+            return Err(format!("unexpected extra argument for diff: '{arg}'"));
+        }
+        i += 1;
+    }
+    let a = match file_a {
+        Some(p) => p,
+        None => return Err(String::from("missing first input path for diff")),
+    };
+    let b = match file_b {
+        Some(p) => p,
+        None => return Err(String::from("missing second input path for diff")),
+    };
+    Ok(CliAction::Diff {
+        file_a: a,
+        file_b: b,
+    })
 }
 
 fn parse_bench(args: &[String]) -> Result<CliAction, String> {
@@ -389,6 +669,9 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         "fmt" => parse_fmt(&args[1..]),
         "get" => parse_get(&args[1..]),
         "stats" => parse_stats(&args[1..]),
+        "validate-jsonl" => parse_validate_jsonl(&args[1..]),
+        "stream" => parse_stream(&args[1..]),
+        "diff" => parse_diff(&args[1..]),
         "bench" => parse_bench(&args[1..]),
         _ => Err(format!("unknown command: '{first}'; try --help")),
     }

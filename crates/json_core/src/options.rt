@@ -1,0 +1,156 @@
+//! Parse/validate options (including strict O(k log k) duplicate-key rejection) and JSONL line validation.
+
+use crate::keys::{KeyRef, cmp_key_ref, extract_object_keys, sort_key_refs};
+use crate::parser::{parse_with_limits, validate_with_limits};
+use crate::swar::is_ws;
+use crate::types::{
+    ERR_DUPLICATE_KEY, JsonError, ParseLimits, ParseOptions, TAG_OBJECT_START, Tape, TapeNode,
+};
+
+#[total]
+fn check_object_dups(
+    input: &[u8],
+    nodes: &[TapeNode],
+    obj_idx: usize,
+    arena: &mut Vec<u8>,
+    keys: &mut Vec<KeyRef>,
+) -> Option<usize> {
+    arena.clear();
+    keys.clear();
+    extract_object_keys(input, nodes, obj_idx, arena, keys);
+    if keys.len() < 2 {
+        return None;
+    }
+    sort_key_refs(input, arena.as_slice(), keys);
+    let ks = keys.as_slice();
+    let limit = ks.len();
+    if limit < 2 {
+        return None;
+    }
+    let stop = limit - 1;
+    let mut best: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < stop {
+        if cmp_key_ref(
+            input,
+            arena.as_slice(),
+            ks[i],
+            input,
+            arena.as_slice(),
+            ks[i + 1],
+        ) == 0
+        {
+            let dup_off = if ks[i + 1].key_offset >= ks[i].key_offset {
+                ks[i + 1].key_offset
+            } else {
+                ks[i].key_offset
+            };
+            best = match best {
+                Some(prev) => {
+                    if dup_off < prev {
+                        Some(dup_off)
+                    } else {
+                        Some(prev)
+                    }
+                }
+                None => Some(dup_off),
+            };
+        }
+        i += 1;
+    }
+    best
+}
+
+#[total]
+fn check_no_duplicate_keys(input: &[u8], tape: &Tape) -> Result<(), JsonError> {
+    let nodes = tape.nodes.as_slice();
+    let nlen = nodes.len();
+    let mut arena: Vec<u8> = Vec::new();
+    let mut keys: Vec<KeyRef> = Vec::new();
+    let mut best_dup: Option<usize> = None;
+    let mut idx: usize = 0;
+    while idx < nlen {
+        let node = nodes[idx];
+        if node.tag == TAG_OBJECT_START {
+            let skip = match best_dup {
+                Some(d) => node.start >= d,
+                None => false,
+            };
+            if !skip {
+                if let Some(dup_off) = check_object_dups(input, nodes, idx, &mut arena, &mut keys) {
+                    best_dup = match best_dup {
+                        Some(prev) => {
+                            if dup_off < prev {
+                                Some(dup_off)
+                            } else {
+                                Some(prev)
+                            }
+                        }
+                        None => Some(dup_off),
+                    };
+                }
+            }
+        }
+        idx += 1;
+    }
+    match best_dup {
+        Some(off) => Err(JsonError::new(ERR_DUPLICATE_KEY, off)),
+        None => Ok(()),
+    }
+}
+
+/// Parses RFC 8259 JSON into a flat `Tape` using `opts`.
+///
+/// When `!opts.reject_duplicate_keys`, delegates directly to `parse_with_limits` (SWAR fast path).
+/// When `opts.reject_duplicate_keys`, verifies that no object contains duplicate direct keys
+/// (after JSON string unescaping) in O(k log k) per object.
+#[total]
+pub fn parse_with_options(input: &[u8], opts: ParseOptions) -> Result<Tape, JsonError>
+    ensures valid { (t : _) → result ≡ Ok t → specs.valid_tape (length input.now) t }
+{
+    let limits = ParseLimits {
+        max_depth: opts.max_depth,
+        max_nodes: opts.max_nodes,
+    };
+    if !opts.reject_duplicate_keys {
+        return parse_with_limits(input, limits);
+    }
+    let tape = parse_with_limits(input, limits)?;
+    check_no_duplicate_keys(input, &tape)?;
+    Ok(tape)
+}
+
+/// Validates RFC 8259 JSON using `opts`.
+///
+/// When `!opts.reject_duplicate_keys`, delegates directly to `validate_with_limits`
+/// (zero-tape SWAR fast path).
+#[total]
+pub fn validate_with_options(input: &[u8], opts: ParseOptions) -> Result<(), JsonError> {
+    if !opts.reject_duplicate_keys {
+        let limits = ParseLimits {
+            max_depth: opts.max_depth,
+            max_nodes: opts.max_nodes,
+        };
+        return validate_with_limits(input, limits);
+    }
+    let _ = parse_with_options(input, opts)?;
+    Ok(())
+}
+
+/// Validates a single JSONL / NDJSON line using `opts`.
+///
+/// Trims trailing RFC 8259 whitespace (including `\r` and `\n`). Returns `Ok(false)` for
+/// empty or whitespace-only lines, `Ok(true)` for a valid JSON value, or `Err(JsonError)`
+/// with byte offset relative to the original `line`.
+#[total]
+pub fn validate_jsonl_line(line: &[u8], opts: ParseOptions) -> Result<bool, JsonError> {
+    let mut end = line.len();
+    while end > 0 && is_ws(line[end - 1]) {
+        end -= 1;
+    }
+    if end == 0 {
+        return Ok(false);
+    }
+    validate_with_options(&line[..end], opts)?;
+    Ok(true)
+}

@@ -1,8 +1,13 @@
 //! Unit tests for `ratjson` CLI argument parsing and formatting helpers.
 
-use crate::args::{BenchMode, CliAction, DEFAULT_BENCH_ITERS, DEFAULT_PRETTY_INDENT, parse_args};
-use crate::{compute_median_ns, format_bench_json, format_fixed_3, format_stats_json};
-use json_core::TapeStats;
+use crate::args::{
+    BenchMode, CliAction, DEFAULT_BENCH_ITERS, DEFAULT_PRETTY_INDENT, VERSION_TEXT, parse_args,
+};
+use crate::{
+    compute_median_ns, format_bench_json, format_fixed_3, format_jsonl_stats_json,
+    format_stats_json, is_blank_json_line,
+};
+use json_core::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, TapeStats};
 
 fn to_args(items: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -36,13 +41,19 @@ fn parse_help_and_version() {
         Ok(CliAction::Version) => true,
         _ => false,
     });
+    assert_eq!(VERSION_TEXT, "ratjson 0.3.0\n");
 }
 
 #[test]
 fn parse_all_subcommands() {
     let a_val = to_args(&["validate", "-"]);
     match parse_args(a_val.as_slice()) {
-        Ok(CliAction::Validate { input }) => assert_eq!(input.as_str(), "-"),
+        Ok(CliAction::Validate { input, opts }) => {
+            assert_eq!(input.as_str(), "-");
+            assert!(!opts.reject_duplicate_keys);
+            assert_eq!(opts.max_depth, DEFAULT_MAX_DEPTH);
+            assert_eq!(opts.max_nodes, DEFAULT_MAX_NODES);
+        }
         _ => panic!("expected Validate"),
     }
 
@@ -51,9 +62,11 @@ fn parse_all_subcommands() {
         Ok(CliAction::Fmt {
             input,
             pretty_indent,
+            opts,
         }) => {
             assert_eq!(input.as_str(), "in.json");
             assert!(pretty_indent.is_none());
+            assert!(!opts.reject_duplicate_keys);
         }
         _ => panic!("expected compact Fmt"),
     }
@@ -63,6 +76,7 @@ fn parse_all_subcommands() {
         Ok(CliAction::Fmt {
             input,
             pretty_indent,
+            opts: _,
         }) => {
             assert_eq!(input.as_str(), "in.json");
             assert_eq!(pretty_indent, Some(DEFAULT_PRETTY_INDENT));
@@ -75,6 +89,7 @@ fn parse_all_subcommands() {
         Ok(CliAction::Fmt {
             input,
             pretty_indent,
+            opts: _,
         }) => {
             assert_eq!(input.as_str(), "-");
             assert_eq!(pretty_indent, Some(4));
@@ -87,6 +102,7 @@ fn parse_all_subcommands() {
         Ok(CliAction::Fmt {
             input,
             pretty_indent,
+            opts: _,
         }) => {
             assert_eq!(input.as_str(), "a.json");
             assert!(pretty_indent.is_none());
@@ -96,17 +112,28 @@ fn parse_all_subcommands() {
 
     let a_get = to_args(&["get", "--raw", "/a/b", "-"]);
     match parse_args(a_get.as_slice()) {
-        Ok(CliAction::Get { raw, path, input }) => {
+        Ok(CliAction::Get {
+            raw,
+            path,
+            input,
+            opts,
+        }) => {
             assert!(raw);
             assert_eq!(path.as_str(), "/a/b");
             assert_eq!(input.as_str(), "-");
+            assert!(!opts.reject_duplicate_keys);
         }
         _ => panic!("expected Get"),
     }
 
     let a_get_root = to_args(&["get", "", "doc.json"]);
     match parse_args(a_get_root.as_slice()) {
-        Ok(CliAction::Get { raw, path, input }) => {
+        Ok(CliAction::Get {
+            raw,
+            path,
+            input,
+            opts: _,
+        }) => {
             assert!(!raw);
             assert_eq!(path.as_str(), "");
             assert_eq!(input.as_str(), "doc.json");
@@ -116,7 +143,10 @@ fn parse_all_subcommands() {
 
     let a_stats = to_args(&["stats", "--", "-weird.json"]);
     match parse_args(a_stats.as_slice()) {
-        Ok(CliAction::Stats { input }) => assert_eq!(input.as_str(), "-weird.json"),
+        Ok(CliAction::Stats { input, opts }) => {
+            assert_eq!(input.as_str(), "-weird.json");
+            assert!(!opts.reject_duplicate_keys);
+        }
         _ => panic!("expected Stats"),
     }
 
@@ -142,22 +172,171 @@ fn parse_all_subcommands() {
 }
 
 #[test]
+fn parse_wave3_subcommands_and_options() {
+    let a_val_opts = to_args(&[
+        "validate",
+        "--no-duplicate-keys",
+        "--max-depth",
+        "12",
+        "--max-nodes=100",
+        "a.json",
+    ]);
+    match parse_args(a_val_opts.as_slice()) {
+        Ok(CliAction::Validate { input, opts }) => {
+            assert_eq!(input.as_str(), "a.json");
+            assert!(opts.reject_duplicate_keys);
+            assert_eq!(opts.max_depth, 12);
+            assert_eq!(opts.max_nodes, 100);
+        }
+        _ => panic!("expected Validate with options"),
+    }
+
+    let a_fmt_opts = to_args(&[
+        "fmt",
+        "--pretty=2",
+        "--no-duplicate-keys",
+        "--max-depth=8",
+        "a.json",
+    ]);
+    match parse_args(a_fmt_opts.as_slice()) {
+        Ok(CliAction::Fmt {
+            input,
+            pretty_indent,
+            opts,
+        }) => {
+            assert_eq!(input.as_str(), "a.json");
+            assert_eq!(pretty_indent, Some(2));
+            assert!(opts.reject_duplicate_keys);
+            assert_eq!(opts.max_depth, 8);
+            assert_eq!(opts.max_nodes, DEFAULT_MAX_NODES);
+        }
+        _ => panic!("expected Fmt with options"),
+    }
+
+    let a_get_many = to_args(&[
+        "get",
+        "--raw",
+        "--no-duplicate-keys",
+        "-p",
+        "/a",
+        "--pointer=/b/0",
+        "-p",
+        "",
+        "doc.json",
+    ]);
+    match parse_args(a_get_many.as_slice()) {
+        Ok(CliAction::GetMany {
+            raw,
+            pointers,
+            input,
+            opts,
+        }) => {
+            assert!(raw);
+            assert!(opts.reject_duplicate_keys);
+            assert_eq!(input.as_str(), "doc.json");
+            assert_eq!(pointers.len(), 3);
+            assert_eq!(pointers[0].as_str(), "/a");
+            assert_eq!(pointers[1].as_str(), "/b/0");
+            assert_eq!(pointers[2].as_str(), "");
+        }
+        _ => panic!("expected GetMany"),
+    }
+
+    let a_stats_opts = to_args(&["stats", "--max-nodes", "50", "-"]);
+    match parse_args(a_stats_opts.as_slice()) {
+        Ok(CliAction::Stats { input, opts }) => {
+            assert_eq!(input.as_str(), "-");
+            assert_eq!(opts.max_nodes, 50);
+        }
+        _ => panic!("expected Stats with options"),
+    }
+
+    let a_jsonl = to_args(&[
+        "validate-jsonl",
+        "--no-duplicate-keys",
+        "--max-depth",
+        "16",
+        "-",
+    ]);
+    match parse_args(a_jsonl.as_slice()) {
+        Ok(CliAction::ValidateJsonl { input, opts }) => {
+            assert_eq!(input.as_str(), "-");
+            assert!(opts.reject_duplicate_keys);
+            assert_eq!(opts.max_depth, 16);
+        }
+        _ => panic!("expected ValidateJsonl"),
+    }
+
+    let a_stream = to_args(&[
+        "stream",
+        "--pointer",
+        "/user/name",
+        "--raw",
+        "--no-duplicate-keys",
+        "--max-depth=5",
+        "--max-nodes=99",
+        "events.ndjson",
+    ]);
+    match parse_args(a_stream.as_slice()) {
+        Ok(CliAction::Stream {
+            pointer,
+            raw,
+            input,
+            opts,
+        }) => {
+            assert_eq!(input.as_str(), "events.ndjson");
+            assert!(raw);
+            assert!(opts.reject_duplicate_keys);
+            assert_eq!(opts.max_depth, 5);
+            assert_eq!(opts.max_nodes, 99);
+            match pointer {
+                Some(p) => assert_eq!(p.as_str(), "/user/name"),
+                None => panic!("expected pointer"),
+            }
+        }
+        _ => panic!("expected Stream"),
+    }
+
+    let a_diff = to_args(&["diff", "left.json", "right.json"]);
+    match parse_args(a_diff.as_slice()) {
+        Ok(CliAction::Diff { file_a, file_b }) => {
+            assert_eq!(file_a.as_str(), "left.json");
+            assert_eq!(file_b.as_str(), "right.json");
+        }
+        _ => panic!("expected Diff"),
+    }
+}
+
+#[test]
 fn parse_invalid_invocations() {
-    let cases: [&[&str]; 14] = [
+    let cases: [&[&str]; 27] = [
         &[],
         &["unknown"],
         &["validate"],
         &["validate", "a.json", "b.json"],
+        &["validate", "--no-duplicate-keys=1", "a.json"],
+        &["validate", "--max-depth", "abc", "a.json"],
+        &["validate", "--max-nodes", "a.json"],
         &["fmt", "--pretty=99", "a.json"],
         &["fmt", "--bogus", "a.json"],
         &["get", "/a"],
         &["get", "--raw=1", "/a", "b.json"],
+        &["get", "-p", "/a"],
+        &["get", "-p", "/a", "/b", "c.json"],
+        &["get", "-p"],
         &["stats", "--bad", "a.json"],
+        &["validate-jsonl"],
+        &["validate-jsonl", "--bad", "a.ndjson"],
+        &["validate-jsonl", "a.ndjson", "b.ndjson"],
+        &["stream"],
+        &["stream", "--pointer", "/a", "--pointer", "/b", "a.ndjson"],
+        &["stream", "--raw=1", "a.ndjson"],
+        &["diff"],
+        &["diff", "a.json"],
+        &["diff", "a.json", "b.json", "c.json"],
+        &["diff", "--unknown", "a.json", "b.json"],
         &["bench"],
         &["bench", "--iters", "0", "a.json"],
-        &["bench", "--mode", "invalid", "a.json"],
-        &["bench", "--iters", "abc", "a.json"],
-        &["--help", "extra"],
     ];
     let mut i: usize = 0;
     while i < cases.len() {
@@ -165,6 +344,29 @@ fn parse_invalid_invocations() {
         assert!(parse_args(a.as_slice()).is_err());
         i += 1;
     }
+    let extra_bench: [&[&str]; 3] = [
+        &["bench", "--mode", "invalid", "a.json"],
+        &["bench", "--iters", "abc", "a.json"],
+        &["--help", "extra"],
+    ];
+    let mut j: usize = 0;
+    while j < extra_bench.len() {
+        let a = to_args(extra_bench[j]);
+        assert!(parse_args(a.as_slice()).is_err());
+        j += 1;
+    }
+}
+
+#[test]
+fn wave3_helpers() {
+    assert_eq!(
+        format_jsonl_stats_json(10, 7, 3).as_str(),
+        "{\"lines_total\":10,\"lines_valid\":7,\"lines_empty\":3}"
+    );
+    assert!(is_blank_json_line(b""));
+    assert!(is_blank_json_line(b" \t\r\n"));
+    assert!(!is_blank_json_line(b" {} \n"));
+    assert!(!is_blank_json_line(b"0"));
 }
 
 #[test]

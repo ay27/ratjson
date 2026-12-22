@@ -1,8 +1,9 @@
 use ratjson::{
-    ERR_CONTROL_CHAR, ERR_INVALID_ESCAPE, ERR_INVALID_LITERAL, ERR_INVALID_NUMBER,
-    ERR_INVALID_POINTER, ERR_INVALID_SURROGATE, ERR_INVALID_UTF8, ERR_NOT_FOUND, ERR_TRAILING_DATA,
-    ERR_UNEXPECTED_EOF, Library, RatJsonNode, TAG_ARRAY_START, TAG_NUMBER, TAG_OBJECT_START,
-    TAG_STRING, TAG_TRUE, VERSION,
+    DIFF_ADDED, DIFF_CHANGED, DIFF_REMOVED, ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_DUPLICATE_KEY,
+    ERR_INVALID_ESCAPE, ERR_INVALID_LITERAL, ERR_INVALID_NUMBER, ERR_INVALID_POINTER,
+    ERR_INVALID_SURROGATE, ERR_INVALID_UTF8, ERR_NODE_LIMIT, ERR_NOT_FOUND, ERR_TRAILING_DATA,
+    ERR_UNEXPECTED_EOF, Library, OPT_REJECT_DUPLICATE_KEYS, ParseOptions, RatJsonNode,
+    TAG_ARRAY_START, TAG_NUMBER, TAG_OBJECT_START, TAG_STRING, TAG_TRUE, VERSION,
 };
 
 fn open_lib() -> Library {
@@ -13,7 +14,12 @@ fn open_lib() -> Library {
 fn version_and_struct_layout() {
     let lib = open_lib();
     assert_eq!(lib.version(), VERSION);
-    assert_eq!(lib.version(), 0x000100);
+    assert_eq!(lib.version(), 0x000300);
+    assert_eq!(ERR_DUPLICATE_KEY, 15);
+    assert_eq!(OPT_REJECT_DUPLICATE_KEYS, 1);
+    assert_eq!(DIFF_ADDED, 1);
+    assert_eq!(DIFF_REMOVED, 2);
+    assert_eq!(DIFF_CHANGED, 3);
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<RatJsonNode>(), 32);
 }
@@ -166,4 +172,148 @@ fn lifetime_and_clone_drop_safety() {
     let formatted = doc.format(0, 0).unwrap();
     drop(doc);
     assert_eq!(formatted.as_bytes(), br#"{"x":[10,20]}"#);
+}
+
+#[test]
+fn validate_and_parse_with_options() {
+    let lib = open_lib();
+    let dup_direct = br#"{"a":1,"a":2}"#;
+    let dup_escaped = br#"{"a":1,"\u0061":2}"#;
+    let nested_same = br#"{"a":{"a":1},"b":{"a":2}}"#;
+
+    let lax = ParseOptions::default();
+    let strict = ParseOptions {
+        reject_duplicate_keys: true,
+        ..ParseOptions::default()
+    };
+
+    assert!(lib.validate_with_options(dup_direct, lax).is_ok());
+    assert!(lib.validate_with_options(dup_escaped, lax).is_ok());
+    assert!(lib.validate_with_options(nested_same, strict).is_ok());
+    assert!(lib.parse_with_options(nested_same, strict).is_ok());
+
+    for payload in [dup_direct.as_slice(), dup_escaped.as_slice()] {
+        let err = lib.validate_with_options(payload, strict).unwrap_err();
+        assert_eq!(err.code, ERR_DUPLICATE_KEY);
+        assert!(err.offset > 0);
+        let parse_err = lib.parse_with_options(payload, strict).err().unwrap();
+        assert_eq!(parse_err.code, ERR_DUPLICATE_KEY);
+        assert!(parse_err.offset > 0);
+    }
+
+    let deep = b"[[[1]]]";
+    assert_eq!(
+        lib.validate_with_options(
+            deep,
+            ParseOptions {
+                max_depth: 2,
+                ..ParseOptions::default()
+            }
+        )
+        .unwrap_err()
+        .code,
+        ERR_DEPTH_LIMIT
+    );
+    assert!(
+        lib.parse_with_options(
+            deep,
+            ParseOptions {
+                max_depth: 3,
+                ..ParseOptions::default()
+            }
+        )
+        .is_ok()
+    );
+
+    let arr = b"[1,2,3]";
+    assert_eq!(
+        lib.parse_with_options(
+            arr,
+            ParseOptions {
+                max_nodes: 3,
+                ..ParseOptions::default()
+            }
+        )
+        .err()
+        .unwrap()
+        .code,
+        ERR_NODE_LIMIT
+    );
+    assert!(lib.parse_with_options(arr, lax).is_ok());
+}
+
+#[test]
+fn query_many_hits_misses_and_empty() {
+    let lib = open_lib();
+    let input = br#"{"a/b":[10,{"c~d":"hi"}],"k":true}"#;
+    let doc = lib.parse(input).unwrap();
+
+    assert!(doc.query_many(&[]).unwrap().is_empty());
+
+    let res = doc
+        .query_many(&["", "/a~1b/0", "/a~1b/1/c~0d", "/missing", "relative"])
+        .unwrap();
+    assert_eq!(res.len(), 5);
+    assert_eq!(res[0].as_ref().unwrap().index(), 0);
+    assert_eq!(res[1].as_ref().unwrap().raw_bytes(), b"10");
+    assert_eq!(res[2].as_ref().unwrap().unescaped_string().unwrap(), "hi");
+    assert_eq!(res[3].as_ref().err().unwrap().code, ERR_NOT_FOUND);
+    assert_eq!(res[4].as_ref().err().unwrap().code, ERR_INVALID_POINTER);
+}
+
+#[test]
+fn diff_equal_changes_and_errors() {
+    let lib = open_lib();
+    let (eq, buf) = lib
+        .diff(
+            br#"{"b":1,"a":"\u0061","z":-0}"#,
+            br#"{ "a" : "a", "b": 1.0, "z": 0 }"#,
+        )
+        .unwrap();
+    assert!(eq);
+    assert_eq!(buf.as_bytes(), b"[]");
+
+    let (eq2, diff_buf) = lib
+        .diff(
+            br#"{"keep":1,"rm":2,"chg":"old","arr":[1,2]}"#,
+            br#"{"keep":1,"add":4,"chg":"new","arr":[1,9,3]}"#,
+        )
+        .unwrap();
+    assert!(!eq2);
+    let diff_str = diff_buf.as_str().unwrap();
+    assert!(diff_str.contains(r#"{"op":"add","path":"/add"}"#));
+    assert!(diff_str.contains(r#"{"op":"remove","path":"/rm"}"#));
+    assert!(diff_str.contains(r#"{"op":"replace","path":"/chg"}"#));
+    assert!(diff_str.contains(r#"{"op":"replace","path":"/arr/1"}"#));
+    assert!(diff_str.contains(r#"{"op":"add","path":"/arr/2"}"#));
+
+    assert!(lib.diff(b"{bad", b"{}").is_err());
+    assert!(lib.diff(b"{}", b"[").is_err());
+}
+
+#[test]
+fn parse_i64_and_parse_f64() {
+    let lib = open_lib();
+    assert_eq!(lib.parse_i64(b"0").unwrap(), 0);
+    assert_eq!(lib.parse_i64(b"-0").unwrap(), 0);
+    assert_eq!(lib.parse_i64(b"-42").unwrap(), -42);
+    assert_eq!(lib.parse_i64(b"9223372036854775807").unwrap(), i64::MAX);
+    assert_eq!(lib.parse_i64(b"-9223372036854775808").unwrap(), i64::MIN);
+    for bad in [
+        b"9223372036854775808".as_slice(),
+        b"-9223372036854775809",
+        b"1.5",
+        b"abc",
+        b"",
+    ] {
+        assert!(lib.parse_i64(bad).is_err(), "expected error for {bad:?}");
+    }
+
+    assert_eq!(lib.parse_f64(b"0").unwrap(), 0.0);
+    assert_eq!(lib.parse_f64(b"42").unwrap(), 42.0);
+    assert!((lib.parse_f64(b"3.14159").unwrap() - 3.14159).abs() < 1e-12);
+    assert!((lib.parse_f64(b"-2.5e-3").unwrap() - (-0.0025)).abs() < 1e-12);
+    for bad in [b"abc".as_slice(), b"", b"1e400"] {
+        assert!(lib.parse_f64(bad).is_err(), "expected error for {bad:?}");
+    }
 }
