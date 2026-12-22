@@ -1,0 +1,465 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.json_core.specs.Grammar use
+    JsonAst, JsonElems, JsonKind, JsonMembers, JsonVal, byte_slice, json_depth, json_nodes,
+    rfc8259_doc, valid_number_bytes, valid_string_inner
+from Rattle.json_core.specs.Parser use
+    is_digit_byte, mk_err, pat_false, pat_null, pat_true, spec_bump, spec_match_false,
+    spec_match_null, spec_match_true, spec_scan_number, spec_scan_string
+from Rattle.json_core.specs.Swar use is_ws_byte, scan_while
+from Rattle.json_core.types use types-JsonError, types-ParseLimits, types-Tape, types-TapeNode
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, take,
+    true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, get_or, set
+from std.List use map
+
+-- ---- Pure compact JSON serializer on semantic `JsonAst` / `JsonVal`
+
+unfoldable pub emit_ast : Bool → (k : JsonKind) → JsonAst k → List ℕ
+emit_ast _ _ JsonAst.jnull = pat_null
+emit_ast _ _ JsonAst.jfalse = pat_false
+emit_ast _ _ JsonAst.jtrue = pat_true
+emit_ast _ _ (JsonAst.jnum bs) = bs
+emit_ast _ _ (JsonAst.jstr bs) = [ 34 ] ++ bs ++ [ 34 ]
+emit_ast _ _ (JsonAst.jarr es) = [ 91 ] ++ emit_ast true JsonKind.k_elems es
+emit_ast _ _ (JsonAst.jobj ms) = [ 123 ] ++ emit_ast true JsonKind.k_members ms
+emit_ast _ _ JsonAst.enil = [ 93 ]
+emit_ast first _ (JsonAst.econs v es) =
+  cond first [] [ 44 ] ++ emit_ast true JsonKind.k_val v ++ emit_ast false JsonKind.k_elems es
+emit_ast _ _ JsonAst.mnil = [ 125 ]
+emit_ast first _ (JsonAst.mcons k v ms) =
+  cond first [] [ 44 ] ++ [ 34 ] ++ k ++ [ 34, 58 ]
+  ++ emit_ast true JsonKind.k_val v ++ emit_ast false JsonKind.k_members ms
+
+abbrev pub emit_compact : JsonVal → List ℕ
+emit_compact v = emit_ast true JsonKind.k_val v
+
+-- ---- Pure functional specification of `serialize::format_node_into(..., indent = 0)`
+
+abbrev pub FmtFrameView : Type 0
+FmtFrameView = Bool × Bool
+
+abbrev pub map_fmt_frame : {A : Type 0} → (A → FmtFrameView) → List A → List FmtFrameView
+map_fmt_frame = map
+
+abbrev pub slice_safe : List ℕ → ℕ → ℕ → List ℕ
+slice_safe input lo hi =
+  cond (leb lo hi && leb hi (length input)) (byte_slice input lo hi) []
+
+abbrev pub spec_fmt_step :
+  List ℕ → types-TapeNode → List FmtFrameView → List ℕ → List FmtFrameView × List ℕ
+spec_fmt_step input node stk out =
+  let tag = node.tag in
+  cond (eqb tag 7 || eqb tag 9)
+    (let stk' = cond (ltb 0 (length stk)) (take (length stk - 1) stk) [] in
+     let ch = cond (eqb tag 7) 93 125 in
+     (stk', out ++ [ ch ]))
+    (let slen = length stk in
+     let pre : List FmtFrameView × List ℕ =
+       cond (ltb 0 slen)
+         (let top_idx = slen - 1 in
+          let top = get_or stk top_idx (false, false) in
+          cond top.1
+            (set stk top_idx (top.0, false), out ++ [ 58 ])
+            (set stk top_idx (true, eqb tag 5), cond top.0 (out ++ [ 44 ]) out))
+         (stk, out) in
+     let stk1 = pre.0 in
+     let out1 = pre.1 in
+     cond (eqb tag 0) (stk1, out1 ++ pat_null)
+       (cond (eqb tag 1) (stk1, out1 ++ pat_false)
+         (cond (eqb tag 2) (stk1, out1 ++ pat_true)
+           (cond (eqb tag 3) (stk1, out1 ++ slice_safe input node.start node.end)
+             (cond (eqb tag 4 || eqb tag 5)
+               (stk1, out1 ++ [ 34 ] ++ slice_safe input node.start node.end ++ [ 34 ])
+               (cond (eqb tag 6) (stk1 ++ [ (false, false) ], out1 ++ [ 91 ])
+                 (cond (eqb tag 8) (stk1 ++ [ (false, false) ], out1 ++ [ 123 ])
+                   (stk1, out1))))))))
+
+unfoldable pub spec_fmt_exec_fuel :
+  List ℕ → List types-TapeNode → ℕ → ℕ → List FmtFrameView → List ℕ → ℕ → List FmtFrameView × List ℕ
+spec_fmt_exec_fuel _ _ _ _ stk out zero = (stk, out)
+spec_fmt_exec_fuel input nodes idx stop stk out (suc fuel) =
+  cond (leb stop idx)
+    (stk, out)
+    (elim (get_elem? nodes idx) [
+      | None ↦ (stk, out)
+      | Some node ↦
+        let next = spec_fmt_step input node stk out in
+        spec_fmt_exec_fuel input nodes (idx + 1) stop next.0 next.1 fuel
+    ])
+
+abbrev pub spec_fmt_exec :
+  List ℕ → List types-TapeNode → ℕ → ℕ → List FmtFrameView → List ℕ → List FmtFrameView × List ℕ
+spec_fmt_exec input nodes idx stop stk out =
+  spec_fmt_exec_fuel input nodes idx stop stk out (stop - idx)
+
+abbrev pub spec_fmt_run :
+  List ℕ → List types-TapeNode → ℕ → ℕ → List FmtFrameView → List ℕ → List ℕ
+spec_fmt_run input nodes idx stop stk out =
+  (spec_fmt_exec input nodes idx stop stk out).1
+
+abbrev pub spec_format_stop_idx : List types-TapeNode → ℕ → ℕ
+spec_format_stop_idx nodes root_idx =
+  elim (get_elem? nodes root_idx) [
+    | None ↦ root_idx
+    | Some root ↦
+      cond ((eqb root.tag 6 || eqb root.tag 8) && leb root_idx root.extra && ltb root.extra (length nodes))
+        (root.extra + 1)
+        (root_idx + 1)
+  ]
+
+abbrev pub spec_format_node_compact : List ℕ → List types-TapeNode → ℕ → List ℕ
+spec_format_node_compact input nodes root_idx =
+  cond (leb (length nodes) root_idx)
+    []
+    (spec_fmt_run input nodes root_idx (spec_format_stop_idx nodes root_idx) [] [])
+
+abbrev pub spec_format_compact : List ℕ → List types-TapeNode → List ℕ
+spec_format_compact input nodes = spec_format_node_compact input nodes 0
+
+-- ---- Stronger structural tape invariant (`tape_encodes_ast` & `well_formed_tape`)
+--
+-- Tracks matched `*_START`/`*_END` pairs with exact mutual `extra` jump links,
+-- strict object key/value alternation, and valid RFC 8259 inner spans while keeping
+-- `specs.valid_tape` intact for backward compatibility.
+
+unfoldable pub tape_encodes_ast :
+  List ℕ → List types-TapeNode → ℕ → ℕ → ℕ → (k : JsonKind) → JsonAst k → Type 0
+tape_encodes_ast _ nodes _ lo hi _ JsonAst.jnull =
+  (hi ≡ lo + 1) × ((n : types-TapeNode) × (get_elem? nodes lo ≡ Some n) × (n.tag ≡ 0))
+tape_encodes_ast _ nodes _ lo hi _ JsonAst.jfalse =
+  (hi ≡ lo + 1) × ((n : types-TapeNode) × (get_elem? nodes lo ≡ Some n) × (n.tag ≡ 1))
+tape_encodes_ast _ nodes _ lo hi _ JsonAst.jtrue =
+  (hi ≡ lo + 1) × ((n : types-TapeNode) × (get_elem? nodes lo ≡ Some n) × (n.tag ≡ 2))
+tape_encodes_ast input nodes _ lo hi _ (JsonAst.jnum bs) =
+  (hi ≡ lo + 1)
+  × (valid_number_bytes bs ≡ true)
+  × ((n : types-TapeNode) × (get_elem? nodes lo ≡ Some n) × (n.tag ≡ 3)
+     × (n.start ≤ n.end) × (n.end ≤ length input) × (byte_slice input n.start n.end ≡ bs))
+tape_encodes_ast input nodes _ lo hi _ (JsonAst.jstr bs) =
+  (hi ≡ lo + 1)
+  × (valid_string_inner bs ≡ true)
+  × ((n : types-TapeNode) × (get_elem? nodes lo ≡ Some n) × (n.tag ≡ 4)
+     × (n.start ≤ n.end) × (n.end ≤ length input) × (byte_slice input n.start n.end ≡ bs))
+tape_encodes_ast input nodes _ lo hi _ (JsonAst.jarr es) =
+  (n : types-TapeNode) × (get_elem? nodes lo ≡ Some n) × (n.tag ≡ 6)
+  × (n.extra + 1 ≡ hi) × (lo < n.extra)
+  × tape_encodes_ast input nodes lo (lo + 1) hi JsonKind.k_elems es
+tape_encodes_ast input nodes _ lo hi _ (JsonAst.jobj ms) =
+  (n : types-TapeNode) × (get_elem? nodes lo ≡ Some n) × (n.tag ≡ 8)
+  × (n.extra + 1 ≡ hi) × (lo < n.extra)
+  × tape_encodes_ast input nodes lo (lo + 1) hi JsonKind.k_members ms
+tape_encodes_ast _ nodes open_idx lo hi _ JsonAst.enil =
+  (hi ≡ lo + 1) × ((n : types-TapeNode) × (get_elem? nodes lo ≡ Some n) × (n.tag ≡ 7) × (n.extra ≡ open_idx))
+tape_encodes_ast input nodes open_idx lo hi _ (JsonAst.econs v es) =
+  (mid : ℕ)
+  × tape_encodes_ast input nodes 0 lo mid JsonKind.k_val v
+  × tape_encodes_ast input nodes open_idx mid hi JsonKind.k_elems es
+tape_encodes_ast _ nodes open_idx lo hi _ JsonAst.mnil =
+  (hi ≡ lo + 1) × ((n : types-TapeNode) × (get_elem? nodes lo ≡ Some n) × (n.tag ≡ 9) × (n.extra ≡ open_idx))
+tape_encodes_ast input nodes open_idx lo hi _ (JsonAst.mcons k v ms) =
+  (mid : ℕ)
+  × (valid_string_inner k ≡ true)
+  × ((kn : types-TapeNode) × (get_elem? nodes lo ≡ Some kn) × (kn.tag ≡ 5)
+     × (kn.start ≤ kn.end) × (kn.end ≤ length input) × (byte_slice input kn.start kn.end ≡ k))
+  × tape_encodes_ast input nodes 0 (lo + 1) mid JsonKind.k_val v
+  × tape_encodes_ast input nodes open_idx mid hi JsonKind.k_members ms
+
+abbrev pub well_formed_tape_for : List ℕ → types-Tape → JsonVal → Type 0
+well_formed_tape_for input tape v =
+  (0 < length tape.nodes)
+  × tape_encodes_ast input tape.nodes 0 0 (length tape.nodes) JsonKind.k_val v
+
+abbrev pub well_formed_tape : List ℕ → types-Tape → Type 0
+well_formed_tape input tape = (v : JsonVal) × well_formed_tape_for input tape v
+
+-- ---- Pure functional specification of `parse_with_limits`'s tape construction
+--
+-- Projects each `TapeNode` to `(tag, start, end, extra)` and each `ParseFrame` to
+-- `(is_object, start_idx)`, abstracting away `flags`, `pad`, and `count` while preserving
+-- exact tags, spans, and container jump links.
+
+abbrev pub TapeEntry : Type 0
+TapeEntry = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub ParseFrameView : Type 0
+ParseFrameView = Bool × ℕ
+
+abbrev pub node_view : types-TapeNode → TapeEntry
+node_view n = (n.tag, n.start, n.end, n.extra)
+
+abbrev pub map_node_view : List types-TapeNode → List TapeEntry
+map_node_view = map node_view
+
+abbrev pub map_frame_view : {A : Type 0} → (A → ParseFrameView) → List A → List ParseFrameView
+map_frame_view = map
+
+abbrev pub eqb_bool : Bool → Bool → Bool
+eqb_bool true true = true
+eqb_bool false false = true
+eqb_bool _ _ = false
+
+abbrev pub spec_patch_entry : TapeEntry → ℕ → ℕ → TapeEntry
+spec_patch_entry e end_idx close_end =
+  (e.0, cond (leb e.1 close_end) e.1 close_end, close_end, end_idx)
+
+abbrev pub spec_patch_entries : List TapeEntry → ℕ → ℕ → ℕ → List TapeEntry
+spec_patch_entries entries start_idx end_idx close_end =
+  set entries start_idx (spec_patch_entry (get_or entries start_idx (0, 0, 0, 0)) end_idx close_end)
+
+abbrev pub spec_tape_close_ok :
+  List TapeEntry → List ParseFrameView → Bool → ℕ → ℕ → List TapeEntry × List ParseFrameView
+spec_tape_close_ok entries fstk expect_obj close_pos close_end =
+  let frame = get_or fstk (length fstk - 1) (false, 0) in
+  let fstk' = take (length fstk - 1) fstk in
+  let end_tag = cond expect_obj 9 7 in
+  let nlen = length entries in
+  let safe_start = cond (ltb frame.1 nlen) frame.1 0 in
+  let entries1 = entries ++ [ (end_tag, close_pos, close_end, safe_start) ] in
+  let entries2 =
+    cond (ltb frame.1 (length entries1))
+      (set entries1 frame.1 (spec_patch_entry (get_or entries1 frame.1 (0, 0, 0, 0)) nlen close_end))
+      entries1 in
+  (entries2, fstk')
+
+abbrev pub spec_tape_close :
+  List TapeEntry → List ParseFrameView → Bool → ℕ → ℕ → ℕ →
+  Result (List TapeEntry × List ParseFrameView) types-JsonError
+spec_tape_close entries fstk expect_obj close_pos close_end max_nodes =
+  elim (get_elem? fstk (length fstk - 1)) [
+    | None ↦ Err (mk_err 2 close_pos)
+    | Some frame ↦
+      cond (eqb_bool frame.0 expect_obj)
+        (cond (leb max_nodes (length entries))
+          (Err (mk_err 11 close_pos))
+          (Ok (spec_tape_close_ok entries fstk expect_obj close_pos close_end)))
+        (Err (mk_err 2 close_pos))
+  ]
+
+abbrev pub spec_tape_scalar :
+  List ℕ → ℕ → ℕ → List TapeEntry → ℕ → Result (ℕ × List TapeEntry) types-JsonError
+spec_tape_scalar input pos b entries max_nodes =
+  cond (eqb b 34)
+    (elim (spec_scan_string input pos) [
+      | Err e ↦ Err e
+      | Ok next ↦
+        cond (leb max_nodes (length entries))
+          (Err (mk_err 11 pos))
+          (Ok (next, entries ++ [ (4, pos + 1, next - 1, 0) ]))
+    ])
+    (cond (eqb b 116)
+      (elim (spec_match_true input pos) [
+        | Err e ↦ Err e
+        | Ok next ↦
+          cond (leb max_nodes (length entries))
+            (Err (mk_err 11 pos))
+            (Ok (next, entries ++ [ (2, pos, next, 0) ]))
+      ])
+      (cond (eqb b 102)
+        (elim (spec_match_false input pos) [
+          | Err e ↦ Err e
+          | Ok next ↦
+            cond (leb max_nodes (length entries))
+              (Err (mk_err 11 pos))
+              (Ok (next, entries ++ [ (1, pos, next, 0) ]))
+        ])
+        (cond (eqb b 110)
+          (elim (spec_match_null input pos) [
+            | Err e ↦ Err e
+            | Ok next ↦
+              cond (leb max_nodes (length entries))
+                (Err (mk_err 11 pos))
+                (Ok (next, entries ++ [ (0, pos, next, 0) ]))
+          ])
+          (cond (eqb b 45 || is_digit_byte b)
+            (elim (spec_scan_number input pos) [
+              | Err e ↦ Err e
+              | Ok next ↦
+                cond (leb max_nodes (length entries))
+                  (Err (mk_err 11 pos))
+                  (Ok (next, entries ++ [ (3, pos, next, 0) ]))
+            ])
+            (Err (mk_err 2 pos))))))
+
+pub data TapeStepOut : Type 0 where
+  cont : ℕ → ℕ → List TapeEntry → List ParseFrameView → TapeStepOut
+  done : ℕ → List TapeEntry → TapeStepOut
+  fail : types-JsonError → TapeStepOut
+
+abbrev pub spec_finish_ws_tape :
+  List ℕ → ℕ → List TapeEntry → Result (List TapeEntry) types-JsonError
+spec_finish_ws_tape input pos entries =
+  let p = scan_while is_ws_byte input pos in
+  cond (ltb p (length input)) (Err (mk_err 3 p)) (Ok entries)
+
+abbrev pub spec_tape_step :
+  List ℕ → ℕ → ℕ → ℕ → ℕ → List TapeEntry → List ParseFrameView → TapeStepOut
+spec_tape_step input max_depth max_nodes pos state entries fstk =
+  let len = length input in
+  let p = scan_while is_ws_byte input pos in
+  cond (leb len p)
+    (TapeStepOut.fail (mk_err 1 p))
+    (let b = get_or input p 0 in
+     cond (eqb state 0 || eqb state 2)
+       (cond (eqb state 2 && eqb b 93)
+         (elim (spec_tape_close entries fstk false p (p + 1) max_nodes) [
+           | Err e ↦ TapeStepOut.fail e
+           | Ok r ↦
+             cond (eqb (length r.1) 0)
+               (TapeStepOut.done (p + 1) r.0)
+               (TapeStepOut.cont (p + 1) 1 r.0 r.1)
+         ])
+         (cond (eqb b 123)
+           (cond (leb max_depth (length fstk))
+             (TapeStepOut.fail (mk_err 10 p))
+             (elim (spec_bump (length entries) max_nodes p) [
+               | Err e ↦ TapeStepOut.fail e
+               | Ok _ ↦
+                 let idx = length entries in
+                 TapeStepOut.cont (p + 1) 3
+                   (entries ++ [ (8, p, p + 1, idx) ])
+                   (fstk ++ [ (true, idx) ])
+             ]))
+           (cond (eqb b 91)
+             (cond (leb max_depth (length fstk))
+               (TapeStepOut.fail (mk_err 10 p))
+               (elim (spec_bump (length entries) max_nodes p) [
+                 | Err e ↦ TapeStepOut.fail e
+                 | Ok _ ↦
+                   let idx = length entries in
+                   TapeStepOut.cont (p + 1) 2
+                     (entries ++ [ (6, p, p + 1, idx) ])
+                     (fstk ++ [ (false, idx) ])
+               ]))
+             (elim (spec_tape_scalar input p b entries max_nodes) [
+               | Err e ↦ TapeStepOut.fail e
+               | Ok r ↦
+                 cond (eqb (length fstk) 0)
+                   (TapeStepOut.done r.0 r.1)
+                   (TapeStepOut.cont r.0 1 r.1 fstk)
+             ]))))
+       (cond (eqb state 3 || eqb state 4)
+         (cond (eqb state 3 && eqb b 125)
+           (elim (spec_tape_close entries fstk true p (p + 1) max_nodes) [
+             | Err e ↦ TapeStepOut.fail e
+             | Ok r ↦
+               cond (eqb (length r.1) 0)
+                 (TapeStepOut.done (p + 1) r.0)
+                 (TapeStepOut.cont (p + 1) 1 r.0 r.1)
+           ])
+           (cond (eqb b 34)
+             (elim (spec_scan_string input p) [
+               | Err e ↦ TapeStepOut.fail e
+               | Ok next ↦
+                 elim (spec_bump (length entries) max_nodes p) [
+                   | Err e ↦ TapeStepOut.fail e
+                   | Ok _ ↦
+                     TapeStepOut.cont next 5
+                       (entries ++ [ (5, p + 1, next - 1, 0) ])
+                       fstk
+                 ]
+             ])
+             (TapeStepOut.fail (mk_err 2 p))))
+         (cond (eqb state 5)
+           (cond (eqb b 58)
+             (TapeStepOut.cont (p + 1) 0 entries fstk)
+             (TapeStepOut.fail (mk_err 2 p)))
+           (cond (eqb (length fstk) 0)
+             (TapeStepOut.done p entries)
+             (let is_obj = (get_or fstk (length fstk - 1) (false, 0)).0 in
+              cond is_obj
+                (cond (eqb b 44)
+                  (TapeStepOut.cont (p + 1) 4 entries fstk)
+                  (cond (eqb b 125)
+                    (elim (spec_tape_close entries fstk true p (p + 1) max_nodes) [
+                      | Err e ↦ TapeStepOut.fail e
+                      | Ok r ↦
+                        cond (eqb (length r.1) 0)
+                          (TapeStepOut.done (p + 1) r.0)
+                          (TapeStepOut.cont (p + 1) 1 r.0 r.1)
+                    ])
+                    (TapeStepOut.fail (mk_err 2 p))))
+                (cond (eqb b 44)
+                  (TapeStepOut.cont (p + 1) 0 entries fstk)
+                  (cond (eqb b 93)
+                    (elim (spec_tape_close entries fstk false p (p + 1) max_nodes) [
+                      | Err e ↦ TapeStepOut.fail e
+                      | Ok r ↦
+                        cond (eqb (length r.1) 0)
+                          (TapeStepOut.done (p + 1) r.0)
+                          (TapeStepOut.cont (p + 1) 1 r.0 r.1)
+                    ])
+                    (TapeStepOut.fail (mk_err 2 p)))))))))
+
+unfoldable pub spec_tape_run_fuel :
+  List ℕ → ℕ → ℕ → ℕ → ℕ → List TapeEntry → List ParseFrameView → ℕ →
+  Result (List TapeEntry) types-JsonError
+spec_tape_run_fuel input _ _ _ _ _ _ zero = Err (mk_err 1 (length input))
+spec_tape_run_fuel input max_d max_n pos st entries fstk (suc fuel) =
+  elim (spec_tape_step input max_d max_n pos st entries fstk) [
+    | TapeStepOut.fail e ↦ Err e
+    | TapeStepOut.done end_pos entries' ↦ spec_finish_ws_tape input end_pos entries'
+    | TapeStepOut.cont next_pos next_st entries' fstk' ↦
+      spec_tape_run_fuel input max_d max_n next_pos next_st entries' fstk' fuel
+  ]
+
+abbrev pub spec_tape_run :
+  List ℕ → ℕ → ℕ → ℕ → ℕ → List TapeEntry → List ParseFrameView →
+  Result (List TapeEntry) types-JsonError
+spec_tape_run input max_d max_n pos st entries fstk =
+  spec_tape_run_fuel input max_d max_n pos st entries fstk (length input - pos + 1)
+
+abbrev pub spec_tape_eval :
+  List ℕ → types-ParseLimits → Result (List TapeEntry) types-JsonError
+spec_tape_eval input limits =
+  spec_tape_run input limits.max_depth limits.max_nodes 0 0 [] []
+
+unfoldable pub tape_encodes_entries :
+  List ℕ → List TapeEntry → ℕ → ℕ → ℕ → (k : JsonKind) → JsonAst k → Type 0
+tape_encodes_entries _ entries _ lo hi _ JsonAst.jnull =
+  (hi ≡ lo + 1) × ((e : TapeEntry) × (get_elem? entries lo ≡ Some e) × (e.0 ≡ 0))
+tape_encodes_entries _ entries _ lo hi _ JsonAst.jfalse =
+  (hi ≡ lo + 1) × ((e : TapeEntry) × (get_elem? entries lo ≡ Some e) × (e.0 ≡ 1))
+tape_encodes_entries _ entries _ lo hi _ JsonAst.jtrue =
+  (hi ≡ lo + 1) × ((e : TapeEntry) × (get_elem? entries lo ≡ Some e) × (e.0 ≡ 2))
+tape_encodes_entries input entries _ lo hi _ (JsonAst.jnum bs) =
+  (hi ≡ lo + 1)
+  × (valid_number_bytes bs ≡ true)
+  × ((e : TapeEntry) × (get_elem? entries lo ≡ Some e) × (e.0 ≡ 3)
+     × (e.1 ≤ e.2) × (e.2 ≤ length input) × (byte_slice input e.1 e.2 ≡ bs))
+tape_encodes_entries input entries _ lo hi _ (JsonAst.jstr bs) =
+  (hi ≡ lo + 1)
+  × (valid_string_inner bs ≡ true)
+  × ((e : TapeEntry) × (get_elem? entries lo ≡ Some e) × (e.0 ≡ 4)
+     × (e.1 ≤ e.2) × (e.2 ≤ length input) × (byte_slice input e.1 e.2 ≡ bs))
+tape_encodes_entries input entries _ lo hi _ (JsonAst.jarr es) =
+  (e : TapeEntry) × (get_elem? entries lo ≡ Some e) × (e.0 ≡ 6)
+  × (e.3 + 1 ≡ hi) × (lo < e.3)
+  × tape_encodes_entries input entries lo (lo + 1) hi JsonKind.k_elems es
+tape_encodes_entries input entries _ lo hi _ (JsonAst.jobj ms) =
+  (e : TapeEntry) × (get_elem? entries lo ≡ Some e) × (e.0 ≡ 8)
+  × (e.3 + 1 ≡ hi) × (lo < e.3)
+  × tape_encodes_entries input entries lo (lo + 1) hi JsonKind.k_members ms
+tape_encodes_entries _ entries open_idx lo hi _ JsonAst.enil =
+  (hi ≡ lo + 1) × ((e : TapeEntry) × (get_elem? entries lo ≡ Some e) × (e.0 ≡ 7) × (e.3 ≡ open_idx))
+tape_encodes_entries input entries open_idx lo hi _ (JsonAst.econs v es) =
+  (mid : ℕ)
+  × tape_encodes_entries input entries 0 lo mid JsonKind.k_val v
+  × tape_encodes_entries input entries open_idx mid hi JsonKind.k_elems es
+tape_encodes_entries _ entries open_idx lo hi _ JsonAst.mnil =
+  (hi ≡ lo + 1) × ((e : TapeEntry) × (get_elem? entries lo ≡ Some e) × (e.0 ≡ 9) × (e.3 ≡ open_idx))
+tape_encodes_entries input entries open_idx lo hi _ (JsonAst.mcons k v ms) =
+  (mid : ℕ)
+  × (valid_string_inner k ≡ true)
+  × ((ke : TapeEntry) × (get_elem? entries lo ≡ Some ke) × (ke.0 ≡ 5)
+     × (ke.1 ≤ ke.2) × (ke.2 ≤ length input) × (byte_slice input ke.1 ke.2 ≡ k))
+  × tape_encodes_entries input entries 0 (lo + 1) mid JsonKind.k_val v
+  × tape_encodes_entries input entries open_idx mid hi JsonKind.k_members ms
+
+abbrev pub tape_matches_doc : List ℕ → types-ParseLimits → types-Tape → Type 0
+tape_matches_doc input limits tape =
+  (v : JsonVal)
+  × (rfc8259_doc input limits ≡ Ok v)
+  × well_formed_tape_for input tape v
+  × (json_depth v ≤ limits.max_depth)
+  × (json_nodes v ≤ limits.max_nodes)

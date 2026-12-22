@@ -4,7 +4,7 @@ use crate::types::{
     DEFAULT_MAX_DEPTH, ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_INVALID_ESCAPE, ERR_INVALID_LITERAL,
     ERR_INVALID_NUMBER, ERR_INVALID_POINTER, ERR_INVALID_SURROGATE, ERR_INVALID_UTF8,
     ERR_NODE_LIMIT, ERR_NOT_FOUND, ERR_TRAILING_DATA, ERR_UNEXPECTED_BYTE, ERR_UNEXPECTED_EOF,
-    FLAG_HAS_ESCAPE, FLAG_IS_FLOAT, ParseLimits, TAG_FALSE, TAG_NULL, TAG_NUMBER,
+    FLAG_HAS_ESCAPE, FLAG_IS_FLOAT, ParseLimits, TAG_FALSE, TAG_KEY, TAG_NULL, TAG_NUMBER,
     TAG_OBJECT_END, TAG_OBJECT_START, TAG_STRING, TAG_TRUE, Tape,
 };
 use crate::{
@@ -335,4 +335,139 @@ fn validate_parse_check_order_parity_at_max_nodes() {
     };
     assert_validate_parse_err_parity(b"[1]", two_nodes, ERR_NODE_LIMIT, 2);
     assert_validate_parse_err_parity(b"[1, 01]", two_nodes, ERR_INVALID_NUMBER, 5);
+}
+
+fn assert_tapes_equivalent(src1: &[u8], t1: &Tape, src2: &[u8], t2: &Tape) {
+    assert!(t1.max_depth == t2.max_depth);
+    assert!(t1.nodes.len() == t2.nodes.len());
+    let mut i: usize = 0;
+    while i < t1.nodes.len() {
+        let n1 = t1.nodes[i];
+        let n2 = t2.nodes[i];
+        assert!(n1.tag == n2.tag);
+        assert!(n1.flags == n2.flags);
+        assert!(n1.count == n2.count);
+        assert!(n1.extra == n2.extra);
+        if n1.tag == TAG_NUMBER || n1.tag == TAG_STRING || n1.tag == TAG_KEY {
+            assert!(n1.start <= n1.end && n1.end <= src1.len());
+            assert!(n2.start <= n2.end && n2.end <= src2.len());
+            assert!(eq_slice(&src1[n1.start..n1.end], &src2[n2.start..n2.end]));
+        }
+        i += 1;
+    }
+
+    let s1 = tape_stats(t1);
+    let s2 = tape_stats(t2);
+    assert!(s1.node_count == s2.node_count);
+    assert!(s1.object_count == s2.object_count);
+    assert!(s1.array_count == s2.array_count);
+    assert!(s1.string_count == s2.string_count);
+    assert!(s1.number_count == s2.number_count);
+    assert!(s1.bool_count == s2.bool_count);
+    assert!(s1.null_count == s2.null_count);
+    assert!(s1.max_depth == s2.max_depth);
+}
+
+fn assert_compact_roundtrip(src: &[u8], expected_compact: &[u8]) {
+    assert!(validate(src).is_ok());
+    let t1 = must_parse(src);
+    let out = format_compact(src, &t1);
+    assert!(eq_slice(out.as_slice(), expected_compact));
+    assert!(validate(out.as_slice()).is_ok());
+    let t2 = must_parse(out.as_slice());
+    assert_tapes_equivalent(src, &t1, out.as_slice(), &t2);
+    let out2 = format_compact(out.as_slice(), &t2);
+    assert!(eq_slice(out2.as_slice(), out.as_slice()));
+}
+
+#[test]
+fn roundtrip_primitives_and_numbers() {
+    assert_compact_roundtrip(b"null", b"null");
+    assert_compact_roundtrip(b" \t\r\n null \n ", b"null");
+    assert_compact_roundtrip(b"true", b"true");
+    assert_compact_roundtrip(b"false", b"false");
+
+    assert_compact_roundtrip(b"0", b"0");
+    assert_compact_roundtrip(b"-0", b"-0");
+    assert_compact_roundtrip(b"123", b"123");
+    assert_compact_roundtrip(b"-45.67e+8", b"-45.67e+8");
+    assert_compact_roundtrip(b"  0.0  ", b"0.0");
+    assert_compact_roundtrip(b"0e0", b"0e0");
+    assert_compact_roundtrip(b"1.25E-30", b"1.25E-30");
+    assert_compact_roundtrip(b"12345678901234567890", b"12345678901234567890");
+}
+
+#[test]
+fn roundtrip_strings_escapes_surrogates_and_del() {
+    assert_compact_roundtrip(b"\"\"", b"\"\"");
+    assert_compact_roundtrip(b"\"hello\"", b"\"hello\"");
+    assert_compact_roundtrip(b"\"\\uD83D\\uDE00\"", b"\"\\uD83D\\uDE00\"");
+    assert_compact_roundtrip(
+        b"\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"",
+        b"\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"",
+    );
+    assert_compact_roundtrip(b"\"\\u0000\\u001F\\u007F\"", b"\"\\u0000\\u001F\\u007F\"");
+    // Multibyte RFC 3629 UTF-8 (2-byte, 3-byte, 4-byte)
+    assert_compact_roundtrip(
+        b"\"caf\xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80\"",
+        b"\"caf\xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80\"",
+    );
+
+    // Combined escapes, surrogate pair, quotes, backslash, newline, and literal 0x7F (DEL).
+    let mut del_str: Vec<u8> = Vec::new();
+    del_str.extend_from_slice(b"\"\\uD83D\\uDE00 \\\" \\\\ \\n ");
+    del_str.push(0x7F);
+    del_str.push(b'"');
+    assert_compact_roundtrip(del_str.as_slice(), del_str.as_slice());
+}
+
+#[test]
+fn roundtrip_empty_and_nested_containers() {
+    assert_compact_roundtrip(b"[]", b"[]");
+    assert_compact_roundtrip(b" [ \t\r\n ] ", b"[]");
+    assert_compact_roundtrip(b"{}", b"{}");
+    assert_compact_roundtrip(b" { \r\n\t } ", b"{}");
+
+    assert_compact_roundtrip(
+        b" [ null , true , false , 0 , -0 , 123 , -45.67e+8 , \"ok\" , [] , {} ] ",
+        b"[null,true,false,0,-0,123,-45.67e+8,\"ok\",[],{}]",
+    );
+
+    let pretty_nested = b"{\n  \"empty_arr\": [],\n  \"empty_obj\": {},\n  \"nested\": {\n    \"arr\": [\n      1,\n      {\"k\\\\1\": \"v\\\"2\\n\\uD83D\\uDE00\"},\n      [-0, 123, -45.67e+8]\n    ],\n    \"flags\": [true, false, null]\n  }\n}";
+    let compact_nested = b"{\"empty_arr\":[],\"empty_obj\":{},\"nested\":{\"arr\":[1,{\"k\\\\1\":\"v\\\"2\\n\\uD83D\\uDE00\"},[-0,123,-45.67e+8]],\"flags\":[true,false,null]}}";
+    assert_compact_roundtrip(pretty_nested, compact_nested);
+
+    // Duplicate keys preserved in exact order.
+    assert_compact_roundtrip(b"{ \"a\" : 1 , \"a\" : 2 }", b"{\"a\":1,\"a\":2}");
+
+    // Subtree round-trip via format_node_compact.
+    let tape = must_parse(pretty_nested);
+    let sub_idx = match query_pointer(pretty_nested, &tape, b"/nested") {
+        Ok(i) => i,
+        Err(_) => panic!(),
+    };
+    let sub_out = format_node_compact(pretty_nested, &tape, sub_idx);
+    let sub_expected = b"{\"arr\":[1,{\"k\\\\1\":\"v\\\"2\\n\\uD83D\\uDE00\"},[-0,123,-45.67e+8]],\"flags\":[true,false,null]}";
+    assert!(eq_slice(sub_out.as_slice(), sub_expected));
+    assert!(validate(sub_out.as_slice()).is_ok());
+    let sub_t2 = must_parse(sub_out.as_slice());
+    assert!(eq_slice(format_compact(sub_out.as_slice(), &sub_t2).as_slice(), sub_expected));
+}
+
+#[test]
+fn roundtrip_exact_parse_limits() {
+    let src = b" { \"a\" : [ 0 , -0 , { \"b\" : \"\\uD83D\\uDE00\" } , true , false , null ] } ";
+    let t1 = must_parse(src);
+    let exact = ParseLimits {
+        max_depth: t1.max_depth,
+        max_nodes: t1.nodes.len(),
+    };
+    assert!(validate_with_limits(src, exact).is_ok());
+    let out = format_compact(src, &t1);
+    assert!(validate_with_limits(out.as_slice(), exact).is_ok());
+    let t2 = match parse_with_limits(out.as_slice(), exact) {
+        Ok(t) => t,
+        Err(_) => panic!(),
+    };
+    assert_tapes_equivalent(src, &t1, out.as_slice(), &t2);
 }

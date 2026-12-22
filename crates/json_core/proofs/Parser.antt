@@ -13,7 +13,6 @@ from Rattle.json_core.crate.needs use
     parser-match_true-loop-i-preserved-goal,
     parser-match_true-returns-clause-spec_eq-goal,
     parser-match_true-returns-then-input-pat-clause-spec_eq-goal,
-    parser-parse_with_limits-loop-pos-preserved-goal,
     parser-parse_with_limits-returns-clause-refines_spec-goal,
     parser-parse_with_limits-returns-in_err-step-clause-refines_spec-goal,
     parser-parse_with_limits-returns-then-pos-len-clause-refines_spec-goal,
@@ -111,7 +110,7 @@ map_bool-set-same f (z ∷ zs) (suc i) x y h hfy =
 
 -- ---- Advance properties of pure functional specs
 
-spec_validate_escape_advances :
+pub spec_validate_escape_advances :
   (input : List ℕ) (p next : ℕ) →
   p < length input →
   spec_validate_escape input p ≡ Ok next →
@@ -133,14 +132,14 @@ spec_validate_escape_advances input p next hlt h =
       omega (h1, h2)
   ] h refl
 
-spec_validate_utf8_multibyte_advances :
+pub spec_validate_utf8_multibyte_advances :
   (input : List ℕ) (p next : ℕ) →
   p < length input →
   spec_validate_utf8_multibyte input p ≡ Ok next →
   (p < next) × (next ≤ length input)
 spec_validate_utf8_multibyte_advances input p next hlt h = grind (hlt, h)
 
-spec_scan_string_fuel_advances :
+pub spec_scan_string_fuel_advances :
   (input : List ℕ) (start fuel cur next : ℕ) →
   start < cur →
   spec_scan_string_fuel input start cur fuel ≡ Ok next →
@@ -303,7 +302,7 @@ spec_scan_number_frac_advances input cur next hle h =
       spec_scan_number_exp_advances input cur next hle hexp
   ]
 
-spec_scan_number_advances :
+pub spec_scan_number_advances :
   (input : List ℕ) (p next : ℕ) →
   p < length input →
   spec_scan_number input p ≡ Ok next →
@@ -340,7 +339,7 @@ spec_scan_number_advances input p next hlt h =
       ]
   ]
 
-spec_scan_scalar_advances :
+pub spec_scan_scalar_advances :
   (input : List ℕ) (p b next : ℕ) →
   p < length input →
   spec_scan_scalar input p b ≡ Ok next →
@@ -988,22 +987,6 @@ parser-parse_with_limits-returns-in_err-step-clause-refines_spec known =
     known.loop-pos.pos known.loop-pos.state (map_bool (λ f. f.is_object) known.loop-pos.stack) (length known.loop-pos.nodes)
     known.in_err-step.field-0 hfail in
   sym hrun ∙ known.loop-pos.invariant.2
-
-pub parser-parse_with_limits-loop-pos-preserved {𝓁} :
-  parser-parse_with_limits-loop-pos-preserved-goal {𝓁}
-parser-parse_with_limits-loop-pos-preserved known =
-  let hok = known.parse_step-step.ensures.step_ok _ known.in_ok-step.is in
-  let hcont = hok.1 known.if-done.is in
-  let hrun = spec_run_cont known.args.input.now known.args.limits.max_depth known.args.limits.max_nodes
-    known.loop-pos.pos known.loop-pos.state (map_bool (λ f. f.is_object) known.loop-pos.stack) (length known.loop-pos.nodes)
-    known.in_ok-step.field-0.pos known.in_ok-step.field-0.state (length known.borrow-parse_step.new)
-    (map_bool (λ f. f.is_object) known.borrow-parse_step-2.new)
-    (omega (known.loop-pos.invariant.0, known.len-len.ensures.value))
-    hcont.1 in
-  ( omega (hok.0, known.len-len.ensures.value)
-  , rw known.len-len.ensures.value known.parse_step-step.ensures.nodes_ok
-  , sym hrun ∙ known.loop-pos.invariant.2
-  )
 
 pub parser-parse_with_limits-returns-then-pos-len-clause-refines_spec {𝓁} :
   parser-parse_with_limits-returns-then-pos-len-clause-refines_spec-goal {𝓁}

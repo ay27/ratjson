@@ -7,6 +7,8 @@ from Rattle.json_core.specs.Utf8 use valid_utf8
 from Rattle.json_core.specs.Parser use
     is_digit_byte, map_bool, pat_false, pat_null, pat_true, spec_eval, spec_match_lit_loop,
     spec_run, spec_scan_string, spec_scan_string_from
+from Rattle.json_core.specs.RoundTrip use
+    map_fmt_frame, map_frame_view, map_node_view, spec_fmt_run, spec_tape_eval, spec_tape_run
 from Rattle.json_core.crate.given use
     parser-match_false-given,
     parser-match_null-given,
@@ -128,7 +130,11 @@ parser-parse_with_limits = record {
     × valid_nodes now.len now.nodes
     × (spec_run now.args.input.now now.args.limits.max_depth now.args.limits.max_nodes
         now.pos now.state (map_bool (λ f. f.is_object) now.stack) (length now.nodes)
-       ≡ spec_eval now.args.input.now now.args.limits);
+       ≡ spec_eval now.args.input.now now.args.limits)
+    × (spec_tape_run now.args.input.now now.args.limits.max_depth now.args.limits.max_nodes
+        now.pos now.state (map_node_view now.nodes)
+        (map_frame_view (λ f. (f.is_object, f.start_idx)) now.stack)
+       ≡ spec_tape_eval now.args.input.now now.args.limits);
   loop-pos-measure = λ now. now.len - now.pos;
 }
 
@@ -190,7 +196,14 @@ serialize-push_indent = record {
 
 abbrev pub serialize-format_node_into {𝓁} : serialize-format_node_into-given {𝓁, _}
 serialize-format_node_into = record {
-  loop-idx = λ now. (now.idx ≤ now.stop_idx) × (now.stop_idx ≤ length now.nodes.now);
+  loop-idx = λ now.
+    (now.idx ≤ now.stop_idx)
+    × (now.stop_idx ≤ length now.nodes.now)
+    × (now.args.indent ≡ 0 →
+        spec_fmt_run now.args.input.now now.nodes.now now.idx now.stop_idx
+          (map_fmt_frame (λ f. (ltb 0 f.emitted, f.expecting_value)) now.stack) now.out.old
+        ≡ spec_fmt_run now.args.input.now now.nodes.now now.args.root_idx now.stop_idx
+            [] now.args.out.old);
   loop-idx-measure = λ now. now.stop_idx - now.idx;
 }
 

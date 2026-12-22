@@ -15,6 +15,7 @@ use crate::utf8::{validate_escape, validate_utf8_multibyte};
 
 ghost { use Rattle.json_core.specs.Swar as swar_spec };
 ghost { use Rattle.json_core.specs.Parser as parser_spec };
+ghost { use Rattle.json_core.specs.RoundTrip as roundtrip_spec };
 
 const ST_VALUE: u8 = 0;
 const ST_AFTER_VALUE: u8 = 1;
@@ -97,6 +98,10 @@ fn scan_string(input: &[u8], pos: usize) -> Result<StringSpan, JsonError>
     ensures spec_eq {
         parser_spec.map_ok (λ s. s.next) result ≡ parser_spec.spec_scan_string input.now pos
     }
+    ensures inner_span {
+        (s : _) → result ≡ Ok s →
+            (s.inner_start ≡ pos + 1) × (s.inner_end + 1 ≡ s.next)
+    }
 {
     let len = input.len();
     let inner_start = pos + 1;
@@ -140,6 +145,9 @@ fn scan_number(input: &[u8], pos: usize) -> Result<NumSpan, JsonError>
     }
     ensures spec_eq {
         parser_spec.map_ok (λ s. s.end) result ≡ parser_spec.spec_scan_number input.now pos
+    }
+    ensures start_eq {
+        (s : _) → result ≡ Ok s → s.start ≡ pos
     }
 {
     let len = input.len();
@@ -517,6 +525,9 @@ fn push_node(
     ensures spec_bump {
         parser_spec.erase_ok result ≡ parser_spec.spec_bump (length nodes.old) max_nodes err_pos
     }
+    ensures ok_nodes {
+        (idx : _) → result ≡ Ok idx → nodes.new ≡ nodes.old ++ [ node ]
+    }
 {
     let idx = nodes.len();
     if idx >= max_nodes {
@@ -541,6 +552,11 @@ fn patch_container(
     requires close_ok { close_end ≤ input_len }
     ensures len_same { length nodes.new ≡ length nodes.old }
     ensures nodes_ok { specs.valid_nodes input_len nodes.new }
+    ensures patch_view {
+        roundtrip_spec.map_node_view nodes.new
+        ≡ roundtrip_spec.spec_patch_entries
+            (roundtrip_spec.map_node_view nodes.old) start_idx end_idx close_end
+    }
 {
     let old = nodes[start_idx];
     let new_start = if old.start <= close_end {
@@ -564,6 +580,10 @@ fn increment_parent_count(stack: &mut Vec<ParseFrame>)
     ensures kinds_same {
         parser_spec.map_bool (λ f. f.is_object) stack.new
         ≡ parser_spec.map_bool (λ f. f.is_object) stack.old
+    }
+    ensures frames_same {
+        roundtrip_spec.map_frame_view (λ f. (f.is_object, f.start_idx)) stack.new
+        ≡ roundtrip_spec.map_frame_view (λ f. (f.is_object, f.start_idx)) stack.old
     }
 {
     let slen = stack.len();
@@ -602,6 +622,15 @@ fn close_container(
             (length nodes.new ≡ length nodes.old + 1)
             × (parser_spec.map_bool (λ f. f.is_object) stack.new
                 ≡ take (length stack.old - 1) (parser_spec.map_bool (λ f. f.is_object) stack.old))
+    }
+    ensures tape_close {
+        result ≡ Ok tt →
+            roundtrip_spec.spec_tape_close
+                (roundtrip_spec.map_node_view nodes.old)
+                (roundtrip_spec.map_frame_view (λ f. (f.is_object, f.start_idx)) stack.old)
+                expect_object close_pos close_end max_nodes
+            ≡ Ok (roundtrip_spec.map_node_view nodes.new,
+                  roundtrip_spec.map_frame_view (λ f. (f.is_object, f.start_idx)) stack.new)
     }
 {
     let frame = match stack.pop() {
@@ -658,6 +687,11 @@ fn parse_scalar_node(
     ensures spec_step {
         (result ≡ parser_spec.spec_step_scalar input.now pos b (length nodes.old) max_nodes)
         × ((next : _) → result ≡ Ok next → length nodes.new ≡ length nodes.old + 1)
+    }
+    ensures tape_scalar {
+        (next : _) → result ≡ Ok next →
+            roundtrip_spec.spec_tape_scalar input.now pos b (roundtrip_spec.map_node_view nodes.old) max_nodes
+            ≡ Ok (next, roundtrip_spec.map_node_view nodes.new)
     }
 {
     let len = input.len();
@@ -749,6 +783,22 @@ fn parse_step(
             parser_spec.spec_step input.now limits.max_depth limits.max_nodes pos_in state_in
                 (parser_spec.map_bool (λ f. f.is_object) stack.old) (length nodes.old)
             ≡ parser_spec.StepOut.fail e
+    }
+    ensures tape_step_ok {
+        (o : _) → result ≡ Ok o →
+            (o.done ≡ false →
+                roundtrip_spec.spec_tape_step input.now limits.max_depth limits.max_nodes pos_in state_in
+                    (roundtrip_spec.map_node_view nodes.old)
+                    (roundtrip_spec.map_frame_view (λ f. (f.is_object, f.start_idx)) stack.old)
+                ≡ roundtrip_spec.TapeStepOut.cont o.pos o.state
+                    (roundtrip_spec.map_node_view nodes.new)
+                    (roundtrip_spec.map_frame_view (λ f. (f.is_object, f.start_idx)) stack.new))
+            × (o.done ≡ true →
+                roundtrip_spec.spec_tape_step input.now limits.max_depth limits.max_nodes pos_in state_in
+                    (roundtrip_spec.map_node_view nodes.old)
+                    (roundtrip_spec.map_frame_view (λ f. (f.is_object, f.start_idx)) stack.old)
+                ≡ roundtrip_spec.TapeStepOut.done o.pos
+                    (roundtrip_spec.map_node_view nodes.new))
     }
 {
     let len = input.len();
@@ -885,6 +935,7 @@ fn parse_step(
 pub fn parse_with_limits(input: &[u8], limits: ParseLimits) -> Result<Tape, JsonError>
     ensures valid { (t : _) → result ≡ Ok t → specs.valid_tape (length input.now) t }
     ensures refines_spec { parser_spec.erase_ok result ≡ parser_spec.spec_eval input.now limits }
+    ensures well_formed { (t : _) → result ≡ Ok t → roundtrip_spec.tape_matches_doc input.now limits t }
 {
     let len = input.len();
     let est = len / 4;
@@ -933,6 +984,7 @@ pub fn parse_with_limits(input: &[u8], limits: ParseLimits) -> Result<Tape, Json
 #[total]
 pub fn parse(input: &[u8]) -> Result<Tape, JsonError>
     ensures valid { (t : _) → result ≡ Ok t → specs.valid_tape (length input.now) t }
+    ensures well_formed { (t : _) → result ≡ Ok t → roundtrip_spec.well_formed_tape input.now t }
 {
     parse_with_limits(input, ParseLimits::default_limits())
 }

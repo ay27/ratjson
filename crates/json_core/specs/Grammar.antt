@@ -1,0 +1,495 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.json_core.specs.Parser use
+    is_digit_byte, mk_err, pack_hex4, pat_false, pat_null, pat_true, spec_bump, spec_finish_ws,
+    spec_hex_digit, spec_match_false, spec_match_null, spec_match_true, spec_scan_number,
+    spec_scan_string
+from Rattle.json_core.specs.Swar use is_plain_str_byte, is_ws_byte, scan_while
+from Rattle.json_core.specs.Utf8 use valid_utf8_2b, valid_utf8_3b, valid_utf8_4b
+from Rattle.json_core.types use types-JsonError, types-ParseLimits
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb,
+    max, not, take, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+-- ---- Byte slice helper
+
+abbrev pub byte_slice : List ℕ → ℕ → ℕ → List ℕ
+byte_slice xs lo hi = drop lo (take hi xs)
+
+-- ---- Semantic JSON AST (RFC 8259 Sections 3-7)
+--
+-- Non-nested strictly positive inductive AST covering values, array element lists,
+-- and object member lists without requiring mutual data declarations.
+
+pub data JsonKind : Type 0 where
+  k_val : JsonKind
+  k_elems : JsonKind
+  k_members : JsonKind
+
+pub data JsonAst : JsonKind → Type 0 where
+  jnull : JsonAst JsonKind.k_val
+  jfalse : JsonAst JsonKind.k_val
+  jtrue : JsonAst JsonKind.k_val
+  jnum : List ℕ → JsonAst JsonKind.k_val
+  jstr : List ℕ → JsonAst JsonKind.k_val
+  jarr : JsonAst JsonKind.k_elems → JsonAst JsonKind.k_val
+  jobj : JsonAst JsonKind.k_members → JsonAst JsonKind.k_val
+  enil : JsonAst JsonKind.k_elems
+  econs : JsonAst JsonKind.k_val → JsonAst JsonKind.k_elems → JsonAst JsonKind.k_elems
+  mnil : JsonAst JsonKind.k_members
+  mcons : List ℕ → JsonAst JsonKind.k_val → JsonAst JsonKind.k_members → JsonAst JsonKind.k_members
+
+abbrev pub JsonVal : Type 0
+JsonVal = JsonAst JsonKind.k_val
+
+abbrev pub JsonElems : Type 0
+JsonElems = JsonAst JsonKind.k_elems
+
+abbrev pub JsonMembers : Type 0
+JsonMembers = JsonAst JsonKind.k_members
+
+-- ---- Declarative RFC 8259 lexical predicates (Sections 2, 6, 7 + strict RFC 3629 UTF-8)
+
+-- RFC 8259 Section 2: ws = *( %x20 / %x09 / %x0A / %x0D )
+unfoldable pub valid_ws_bytes : List ℕ → Bool
+valid_ws_bytes [] = true
+valid_ws_bytes (b ∷ rest) = is_ws_byte b && valid_ws_bytes rest
+
+-- RFC 8259 Section 6: number = [ minus ] int [ frac ] [ exp ]
+abbrev pub is_digit19_byte : ℕ → Bool
+is_digit19_byte b = leb 49 b && leb b 57
+
+abbrev pub is_num_cont_byte : ℕ → Bool
+is_num_cont_byte b = is_digit_byte b || eqb b 46 || eqb b 101 || eqb b 69
+
+unfoldable pub valid_digits0 : List ℕ → Bool
+valid_digits0 [] = true
+valid_digits0 (b ∷ rest) = is_digit_byte b && valid_digits0 rest
+
+abbrev pub valid_digits1 : List ℕ → Bool
+valid_digits1 [] = false
+valid_digits1 (b ∷ rest) = is_digit_byte b && valid_digits0 rest
+
+abbrev pub valid_num_exp_sign : List ℕ → Bool
+valid_num_exp_sign [] = false
+valid_num_exp_sign (b ∷ rest) =
+  cond (eqb b 43 || eqb b 45) (valid_digits1 rest) (valid_digits1 (b ∷ rest))
+
+abbrev pub valid_num_exp : List ℕ → Bool
+valid_num_exp [] = true
+valid_num_exp (b ∷ rest) = (eqb b 101 || eqb b 69) && valid_num_exp_sign rest
+
+unfoldable pub valid_frac_digits0 : List ℕ → Bool
+valid_frac_digits0 [] = true
+valid_frac_digits0 (b ∷ rest) =
+  cond (is_digit_byte b) (valid_frac_digits0 rest) (valid_num_exp (b ∷ rest))
+
+abbrev pub valid_frac_digits1 : List ℕ → Bool
+valid_frac_digits1 [] = false
+valid_frac_digits1 (b ∷ rest) = is_digit_byte b && valid_frac_digits0 rest
+
+abbrev pub valid_num_frac : List ℕ → Bool
+valid_num_frac [] = true
+valid_num_frac (b ∷ rest) =
+  cond (eqb b 46) (valid_frac_digits1 rest) (valid_num_exp (b ∷ rest))
+
+unfoldable pub valid_int_digits0 : List ℕ → Bool
+valid_int_digits0 [] = true
+valid_int_digits0 (b ∷ rest) =
+  cond (is_digit_byte b) (valid_int_digits0 rest) (valid_num_frac (b ∷ rest))
+
+abbrev pub valid_num_int : List ℕ → Bool
+valid_num_int [] = false
+valid_num_int (b ∷ rest) =
+  cond (eqb b 48)
+    (valid_num_frac rest)
+    (is_digit19_byte b && valid_int_digits0 rest)
+
+abbrev pub valid_number_bytes : List ℕ → Bool
+valid_number_bytes [] = false
+valid_number_bytes (b ∷ rest) =
+  cond (eqb b 45) (valid_num_int rest) (valid_num_int (b ∷ rest))
+
+-- RFC 8259 Section 7 + RFC 3629: inner bytes of a JSON string (excluding outer quotes)
+abbrev pub is_simple_escape_byte : ℕ → Bool
+is_simple_escape_byte b =
+  eqb b 34 || eqb b 92 || eqb b 47 || eqb b 98
+  || eqb b 102 || eqb b 110 || eqb b 114 || eqb b 116
+
+abbrev pub hex4_val : ℕ → ℕ → ℕ → ℕ → Option ℕ
+hex4_val b0 b1 b2 b3 =
+  elim (spec_hex_digit b0) [
+    | None ↦ None
+    | Some d0 ↦ elim (spec_hex_digit b1) [
+        | None ↦ None
+        | Some d1 ↦ elim (spec_hex_digit b2) [
+            | None ↦ None
+            | Some d2 ↦ elim (spec_hex_digit b3) [
+                | None ↦ None
+                | Some d3 ↦ Some (pack_hex4 d0 d1 d2 d3)
+              ]
+          ]
+      ]
+  ]
+
+unfoldable pub valid_string_inner_fuel : List ℕ → ℕ → Bool
+valid_string_inner_fuel [] _ = true
+valid_string_inner_fuel (_ ∷ _) zero = false
+valid_string_inner_fuel (b ∷ rest) (suc fuel) =
+  cond (is_plain_str_byte b)
+    (valid_string_inner_fuel rest fuel)
+    (cond (eqb b 92)
+      (elim rest [
+        | [] ↦ false
+        | e ∷ r1 ↦
+          cond (is_simple_escape_byte e)
+            (valid_string_inner_fuel r1 fuel)
+            (cond (eqb e 117)
+              (elim r1 [
+                | [] ↦ false
+                | h0 ∷ r1a ↦ elim r1a [
+                    | [] ↦ false
+                    | h1 ∷ r1b ↦ elim r1b [
+                        | [] ↦ false
+                        | h2 ∷ r1c ↦ elim r1c [
+                            | [] ↦ false
+                            | h3 ∷ r2 ↦
+                              elim (hex4_val h0 h1 h2 h3) [
+                                | None ↦ false
+                                | Some cu ↦
+                                  cond (leb 0xD800 cu && leb cu 0xDBFF)
+                                    (elim r2 [
+                                      | [] ↦ false
+                                      | bs2 ∷ r2a ↦ elim r2a [
+                                          | [] ↦ false
+                                          | u2 ∷ r2b ↦ elim r2b [
+                                              | [] ↦ false
+                                              | l0 ∷ r2c ↦ elim r2c [
+                                                  | [] ↦ false
+                                                  | l1 ∷ r2d ↦ elim r2d [
+                                                      | [] ↦ false
+                                                      | l2 ∷ r2e ↦ elim r2e [
+                                                          | [] ↦ false
+                                                          | l3 ∷ r3 ↦
+                                                            eqb bs2 92 && eqb u2 117
+                                                            && elim (hex4_val l0 l1 l2 l3) [
+                                                                 | None ↦ false
+                                                                 | Some lo ↦ leb 0xDC00 lo && leb lo 0xDFFF && valid_string_inner_fuel r3 fuel
+                                                               ]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ])
+                                    (cond (leb 0xDC00 cu && leb cu 0xDFFF)
+                                      false
+                                      (valid_string_inner_fuel r2 fuel))
+                              ]
+                          ]
+                      ]
+                  ]
+              ])
+              false)
+      ])
+      (cond (ltb b 32 || eqb b 34)
+        false
+        (cond (leb 0xC2 b && leb b 0xDF)
+          (elim rest [
+            | [] ↦ false
+            | b1 ∷ r1 ↦ valid_utf8_2b b b1 && valid_string_inner_fuel r1 fuel
+          ])
+          (cond (leb 0xE0 b && leb b 0xEF)
+            (elim rest [
+              | [] ↦ false
+              | b1 ∷ r1 ↦ elim r1 [
+                  | [] ↦ false
+                  | b2 ∷ r2 ↦ valid_utf8_3b b b1 b2 && valid_string_inner_fuel r2 fuel
+                ]
+            ])
+            (cond (leb 0xF0 b && leb b 0xF4)
+              (elim rest [
+                | [] ↦ false
+                | b1 ∷ r1 ↦ elim r1 [
+                    | [] ↦ false
+                    | b2 ∷ r2 ↦ elim r2 [
+                        | [] ↦ false
+                        | b3 ∷ r3 ↦ valid_utf8_4b b b1 b2 b3 && valid_string_inner_fuel r3 fuel
+                      ]
+                  ]
+              ])
+              false)))))
+
+abbrev pub valid_string_inner : List ℕ → Bool
+valid_string_inner xs = valid_string_inner_fuel xs (length xs)
+
+-- ---- Semantic well-formedness, depth, and tape node count on `JsonAst`
+
+unfoldable pub valid_ast : (k : JsonKind) → JsonAst k → Bool
+valid_ast _ JsonAst.jnull = true
+valid_ast _ JsonAst.jfalse = true
+valid_ast _ JsonAst.jtrue = true
+valid_ast _ (JsonAst.jnum bs) = valid_number_bytes bs
+valid_ast _ (JsonAst.jstr bs) = valid_string_inner bs
+valid_ast _ (JsonAst.jarr es) = valid_ast JsonKind.k_elems es
+valid_ast _ (JsonAst.jobj ms) = valid_ast JsonKind.k_members ms
+valid_ast _ JsonAst.enil = true
+valid_ast _ (JsonAst.econs v es) = valid_ast JsonKind.k_val v && valid_ast JsonKind.k_elems es
+valid_ast _ JsonAst.mnil = true
+valid_ast _ (JsonAst.mcons k v ms) =
+  valid_string_inner k && valid_ast JsonKind.k_val v && valid_ast JsonKind.k_members ms
+
+abbrev pub valid_json_val : JsonVal → Type 0
+valid_json_val v = valid_ast JsonKind.k_val v ≡ true
+
+unfoldable pub ast_depth : (k : JsonKind) → JsonAst k → ℕ
+ast_depth _ JsonAst.jnull = 0
+ast_depth _ JsonAst.jfalse = 0
+ast_depth _ JsonAst.jtrue = 0
+ast_depth _ (JsonAst.jnum _) = 0
+ast_depth _ (JsonAst.jstr _) = 0
+ast_depth _ (JsonAst.jarr es) = 1 + ast_depth JsonKind.k_elems es
+ast_depth _ (JsonAst.jobj ms) = 1 + ast_depth JsonKind.k_members ms
+ast_depth _ JsonAst.enil = 0
+ast_depth _ (JsonAst.econs v es) = max (ast_depth JsonKind.k_val v) (ast_depth JsonKind.k_elems es)
+ast_depth _ JsonAst.mnil = 0
+ast_depth _ (JsonAst.mcons _ v ms) = max (ast_depth JsonKind.k_val v) (ast_depth JsonKind.k_members ms)
+
+abbrev pub json_depth : JsonVal → ℕ
+json_depth v = ast_depth JsonKind.k_val v
+
+unfoldable pub ast_nodes : (k : JsonKind) → JsonAst k → ℕ
+ast_nodes _ JsonAst.jnull = 1
+ast_nodes _ JsonAst.jfalse = 1
+ast_nodes _ JsonAst.jtrue = 1
+ast_nodes _ (JsonAst.jnum _) = 1
+ast_nodes _ (JsonAst.jstr _) = 1
+ast_nodes _ (JsonAst.jarr es) = 1 + ast_nodes JsonKind.k_elems es
+ast_nodes _ (JsonAst.jobj ms) = 1 + ast_nodes JsonKind.k_members ms
+ast_nodes _ JsonAst.enil = 1
+ast_nodes _ (JsonAst.econs v es) = ast_nodes JsonKind.k_val v + ast_nodes JsonKind.k_elems es
+ast_nodes _ JsonAst.mnil = 1
+ast_nodes _ (JsonAst.mcons _ v ms) = 1 + ast_nodes JsonKind.k_val v + ast_nodes JsonKind.k_members ms
+
+abbrev pub json_nodes : JsonVal → ℕ
+json_nodes v = ast_nodes JsonKind.k_val v
+
+-- ---- Declarative recursive / fuel-indexed RFC 8259 grammar (Sections 2-7)
+
+pub data GrammarMode : Type 0 where
+  m_value : GrammarMode
+  m_arr_first : GrammarMode
+  m_arr_rest : GrammarMode
+  m_obj_first : GrammarMode
+  m_obj_rest : GrammarMode
+
+abbrev pub mode_kind : GrammarMode → JsonKind
+mode_kind GrammarMode.m_value = JsonKind.k_val
+mode_kind GrammarMode.m_arr_first = JsonKind.k_elems
+mode_kind GrammarMode.m_arr_rest = JsonKind.k_elems
+mode_kind GrammarMode.m_obj_first = JsonKind.k_members
+mode_kind GrammarMode.m_obj_rest = JsonKind.k_members
+
+abbrev pub rfc8259_scalar : List ℕ → ℕ → ℕ → ℕ → ℕ → Result (JsonVal × ℕ × ℕ) types-JsonError
+rfc8259_scalar input p b nc max_n =
+  cond (eqb b 34)
+    (elim (spec_scan_string input p) [
+      | Err e ↦ Err e
+      | Ok next ↦
+        cond (leb max_n nc)
+          (Err (mk_err 11 p))
+          (Ok (JsonAst.jstr (byte_slice input (p + 1) (next - 1)), next, nc + 1))
+    ])
+    (cond (eqb b 116)
+      (elim (spec_match_true input p) [
+        | Err e ↦ Err e
+        | Ok next ↦ cond (leb max_n nc) (Err (mk_err 11 p)) (Ok (JsonAst.jtrue, next, nc + 1))
+      ])
+      (cond (eqb b 102)
+        (elim (spec_match_false input p) [
+          | Err e ↦ Err e
+          | Ok next ↦ cond (leb max_n nc) (Err (mk_err 11 p)) (Ok (JsonAst.jfalse, next, nc + 1))
+        ])
+        (cond (eqb b 110)
+          (elim (spec_match_null input p) [
+            | Err e ↦ Err e
+            | Ok next ↦ cond (leb max_n nc) (Err (mk_err 11 p)) (Ok (JsonAst.jnull, next, nc + 1))
+          ])
+          (cond (eqb b 45 || is_digit_byte b)
+            (elim (spec_scan_number input p) [
+              | Err e ↦ Err e
+              | Ok next ↦
+                cond (leb max_n nc)
+                  (Err (mk_err 11 p))
+                  (Ok (JsonAst.jnum (byte_slice input p next), next, nc + 1))
+            ])
+            (Err (mk_err 2 p))))))
+
+unfoldable pub rfc8259_grammar_fuel :
+  (mode : GrammarMode) → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ →
+  Result (JsonAst (mode_kind mode) × ℕ × ℕ) types-JsonError
+rfc8259_grammar_fuel _ input _ _ _ _ _ zero = Err (mk_err 1 (length input))
+rfc8259_grammar_fuel GrammarMode.m_value input max_d max_n depth pos nc (suc fuel) =
+  let len = length input in
+  let p = scan_while is_ws_byte input pos in
+  cond (leb len p)
+    (Err (mk_err 1 p))
+    (let b = get_or input p 0 in
+     cond (eqb b 123)
+       (cond (leb max_d depth)
+         (Err (mk_err 10 p))
+         (elim (spec_bump nc max_n p) [
+           | Err e ↦ Err e
+           | Ok _ ↦
+             elim (rfc8259_grammar_fuel GrammarMode.m_obj_first input max_d max_n (depth + 1) (p + 1) (nc + 1) fuel) [
+               | Err e ↦ Err e
+               | Ok r ↦ Ok (JsonAst.jobj r.0, r.1, r.2)
+             ]
+         ]))
+       (cond (eqb b 91)
+         (cond (leb max_d depth)
+           (Err (mk_err 10 p))
+           (elim (spec_bump nc max_n p) [
+             | Err e ↦ Err e
+             | Ok _ ↦
+               elim (rfc8259_grammar_fuel GrammarMode.m_arr_first input max_d max_n (depth + 1) (p + 1) (nc + 1) fuel) [
+                 | Err e ↦ Err e
+                 | Ok r ↦ Ok (JsonAst.jarr r.0, r.1, r.2)
+               ]
+           ]))
+         (rfc8259_scalar input p b nc max_n)))
+rfc8259_grammar_fuel GrammarMode.m_arr_first input max_d max_n depth pos nc (suc fuel) =
+  let len = length input in
+  let p = scan_while is_ws_byte input pos in
+  cond (leb len p)
+    (Err (mk_err 1 p))
+    (cond (eqb (get_or input p 0) 93)
+      (elim (spec_bump nc max_n p) [
+        | Err e ↦ Err e
+        | Ok _ ↦ Ok (JsonAst.enil, p + 1, nc + 1)
+      ])
+      (elim (rfc8259_grammar_fuel GrammarMode.m_value input max_d max_n depth pos nc fuel) [
+        | Err e ↦ Err e
+        | Ok rv ↦
+          elim (rfc8259_grammar_fuel GrammarMode.m_arr_rest input max_d max_n depth rv.1 rv.2 fuel) [
+            | Err e ↦ Err e
+            | Ok re ↦ Ok (JsonAst.econs rv.0 re.0, re.1, re.2)
+          ]
+      ]))
+rfc8259_grammar_fuel GrammarMode.m_arr_rest input max_d max_n depth pos nc (suc fuel) =
+  let len = length input in
+  let p = scan_while is_ws_byte input pos in
+  cond (leb len p)
+    (Err (mk_err 1 p))
+    (let b = get_or input p 0 in
+     cond (eqb b 93)
+       (elim (spec_bump nc max_n p) [
+         | Err e ↦ Err e
+         | Ok _ ↦ Ok (JsonAst.enil, p + 1, nc + 1)
+       ])
+       (cond (eqb b 44)
+         (elim (rfc8259_grammar_fuel GrammarMode.m_value input max_d max_n depth (p + 1) nc fuel) [
+           | Err e ↦ Err e
+           | Ok rv ↦
+             elim (rfc8259_grammar_fuel GrammarMode.m_arr_rest input max_d max_n depth rv.1 rv.2 fuel) [
+               | Err e ↦ Err e
+               | Ok re ↦ Ok (JsonAst.econs rv.0 re.0, re.1, re.2)
+             ]
+         ])
+         (Err (mk_err 2 p))))
+rfc8259_grammar_fuel GrammarMode.m_obj_first input max_d max_n depth pos nc (suc fuel) =
+  let len = length input in
+  let p = scan_while is_ws_byte input pos in
+  cond (leb len p)
+    (Err (mk_err 1 p))
+    (let b = get_or input p 0 in
+     cond (eqb b 125)
+       (elim (spec_bump nc max_n p) [
+         | Err e ↦ Err e
+         | Ok _ ↦ Ok (JsonAst.mnil, p + 1, nc + 1)
+       ])
+       (cond (eqb b 34)
+         (elim (spec_scan_string input p) [
+           | Err e ↦ Err e
+           | Ok knext ↦
+             elim (spec_bump nc max_n p) [
+               | Err e ↦ Err e
+               | Ok _ ↦
+                 let pc = scan_while is_ws_byte input knext in
+                 cond (leb len pc)
+                   (Err (mk_err 1 pc))
+                   (cond (eqb (get_or input pc 0) 58)
+                     (elim (rfc8259_grammar_fuel GrammarMode.m_value input max_d max_n depth (pc + 1) (nc + 1) fuel) [
+                       | Err e ↦ Err e
+                       | Ok rv ↦
+                         elim (rfc8259_grammar_fuel GrammarMode.m_obj_rest input max_d max_n depth rv.1 rv.2 fuel) [
+                           | Err e ↦ Err e
+                           | Ok rm ↦
+                             Ok (JsonAst.mcons (byte_slice input (p + 1) (knext - 1)) rv.0 rm.0, rm.1, rm.2)
+                         ]
+                     ])
+                     (Err (mk_err 2 pc)))
+             ]
+         ])
+         (Err (mk_err 2 p))))
+rfc8259_grammar_fuel GrammarMode.m_obj_rest input max_d max_n depth pos nc (suc fuel) =
+  let len = length input in
+  let p = scan_while is_ws_byte input pos in
+  cond (leb len p)
+    (Err (mk_err 1 p))
+    (let b = get_or input p 0 in
+     cond (eqb b 125)
+       (elim (spec_bump nc max_n p) [
+         | Err e ↦ Err e
+         | Ok _ ↦ Ok (JsonAst.mnil, p + 1, nc + 1)
+       ])
+       (cond (eqb b 44)
+         (let pk = scan_while is_ws_byte input (p + 1) in
+          cond (leb len pk)
+            (Err (mk_err 1 pk))
+            (cond (eqb (get_or input pk 0) 34)
+              (elim (spec_scan_string input pk) [
+                | Err e ↦ Err e
+                | Ok knext ↦
+                  elim (spec_bump nc max_n pk) [
+                    | Err e ↦ Err e
+                    | Ok _ ↦
+                      let pc = scan_while is_ws_byte input knext in
+                      cond (leb len pc)
+                        (Err (mk_err 1 pc))
+                        (cond (eqb (get_or input pc 0) 58)
+                          (elim (rfc8259_grammar_fuel GrammarMode.m_value input max_d max_n depth (pc + 1) (nc + 1) fuel) [
+                            | Err e ↦ Err e
+                            | Ok rv ↦
+                              elim (rfc8259_grammar_fuel GrammarMode.m_obj_rest input max_d max_n depth rv.1 rv.2 fuel) [
+                                | Err e ↦ Err e
+                                | Ok rm ↦
+                                  Ok (JsonAst.mcons (byte_slice input (pk + 1) (knext - 1)) rv.0 rm.0, rm.1, rm.2)
+                              ]
+                          ])
+                          (Err (mk_err 2 pc)))
+                  ]
+              ])
+              (Err (mk_err 2 pk))))
+         (Err (mk_err 2 p))))
+
+abbrev pub grammar_fuel_for : GrammarMode → ℕ → ℕ → ℕ
+grammar_fuel_for GrammarMode.m_arr_first len pos = 2 * (len - pos) + 2
+grammar_fuel_for _ len pos = 2 * (len - pos) + 1
+
+abbrev pub rfc8259_value :
+  List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Result (JsonVal × ℕ × ℕ) types-JsonError
+rfc8259_value input max_d max_n depth pos nc =
+  rfc8259_grammar_fuel GrammarMode.m_value input max_d max_n depth pos nc
+    (grammar_fuel_for GrammarMode.m_value (length input) pos)
+
+abbrev pub rfc8259_doc : List ℕ → types-ParseLimits → Result JsonVal types-JsonError
+rfc8259_doc input limits =
+  elim (rfc8259_value input limits.max_depth limits.max_nodes 0 0 0) [
+    | Err e ↦ Err e
+    | Ok r ↦
+      elim (spec_finish_ws input r.1) [
+        | Err e ↦ Err e
+        | Ok _ ↦ Ok r.0
+      ]
+  ]

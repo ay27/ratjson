@@ -5,6 +5,8 @@ use crate::types::{
     TAG_OBJECT_START, TAG_STRING, TAG_TRUE, Tape, TapeStats,
 };
 
+ghost { use Rattle.json_core.specs.RoundTrip as roundtrip_spec };
+
 const MAX_INDENT_SPACES: usize = 4096;
 
 #[derive(Clone, Copy, Drop)]
@@ -29,7 +31,12 @@ fn push_indent(out: &mut Vec<u8>, depth: usize, indent: usize) {
 }
 
 #[total]
-fn format_node_into(input: &[u8], tape: &Tape, root_idx: usize, indent: usize, out: &mut Vec<u8>) {
+fn format_node_into(input: &[u8], tape: &Tape, root_idx: usize, indent: usize, out: &mut Vec<u8>)
+    ensures compact_eq {
+        indent ≡ 0 →
+            out.new ≡ out.old ++ roundtrip_spec.spec_format_node_compact input.now tape.now.nodes root_idx
+    }
+{
     let nodes = tape.nodes.as_slice();
     let nlen = nodes.len();
     if root_idx >= nlen {
@@ -128,7 +135,11 @@ fn format_node_into(input: &[u8], tape: &Tape, root_idx: usize, indent: usize, o
 
 /// Formats the subtree rooted at `idx` as compact JSON. Returns an empty `Vec` if `idx` is out of bounds.
 #[total]
-pub fn format_node_compact(input: &[u8], tape: &Tape, idx: usize) -> Vec<u8> {
+pub fn format_node_compact(input: &[u8], tape: &Tape, idx: usize) -> Vec<u8>
+    ensures spec_eq {
+        result ≡ roundtrip_spec.spec_format_node_compact input.now tape.now.nodes idx
+    }
+{
     let mut out: Vec<u8> = Vec::new();
     format_node_into(input, tape, idx, 0, &mut out);
     out
@@ -144,7 +155,11 @@ pub fn format_node_pretty(input: &[u8], tape: &Tape, idx: usize, indent: usize) 
 
 /// Formats the root value of `tape` as compact JSON.
 #[total]
-pub fn format_compact(input: &[u8], tape: &Tape) -> Vec<u8> {
+pub fn format_compact(input: &[u8], tape: &Tape) -> Vec<u8>
+    ensures spec_eq {
+        result ≡ roundtrip_spec.spec_format_compact input.now tape.now.nodes
+    }
+{
     let mut out: Vec<u8> = Vec::with_capacity(input.len());
     format_node_into(input, tape, 0, 0, &mut out);
     out
