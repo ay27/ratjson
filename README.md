@@ -1,33 +1,33 @@
 # ratjson
 
-A formally verified RFC 8259 JSON parser, validator, RFC 6901 JSON Pointer query engine, streaming JSONL processor, structural diff engine, and formatter built in Rattle (**v0.3.0**) — **one verified core, three deliverables**:
+A formally verified RFC 8259 JSON parser, validator, RFC 6901 JSON Pointer & JSONPath query engine, streaming JSONL processor, structural diff engine, and formatter built in Rattle (**v0.4.0**) — **one verified core, three deliverables**:
 
-1. **Static CLI (`ratjson_o3`)** — self-contained `x86_64-linux` static PIE ELF binary (`386,104` bytes, **zero `DT_NEEDED`**) with full machine-code verification.
-2. **C-ABI Shared Library (`libratjson.so`)** — thin FFI forwarding layer (`276,592` bytes, `BIND_NOW`, `NODELETE`) exporting 19 `ratjson_*` symbols (`bindings/c/ratjson.h`, `RATJSON_VERSION 0x000300`).
-3. **Language Bindings** — zero-dependency Python (`ctypes`, plus verified optional CPython C-API extension `_ratjson_c` beating stdlib `json.loads` on all three corpora) and zero-dependency Rust (`dlopen`/`dlsym`) bindings over `libratjson.so`.
+1. **Static CLI (`ratjson_o3`)** — self-contained `x86_64-linux` static PIE ELF binary (`415,280` bytes, **zero `DT_NEEDED`**) with full machine-code verification.
+2. **C-ABI Shared Library (`libratjson.so`)** — thin FFI forwarding layer (`294,256` bytes, `BIND_NOW`, `NODELETE`, max `GLIBC_2.34`) exporting **20** `ratjson_*` symbols (`bindings/c/ratjson.h`, `RATJSON_VERSION 0x000400`).
+3. **Language Bindings** — zero-dependency Python (`ctypes` with auto-loaded CPython C-API extension `_ratjson_c` in the self-contained `cp312-linux_x86_64` wheel, beating stdlib `json.loads` out of the box) and zero-dependency Rust (`dlopen`/`dlsym`, optional zero-copy `serde::Deserializer`) bindings over `libratjson.so`.
 
 > **Platform:** `x86_64-linux` only (`#![targets("x86_64-linux")]`).  
-> **ABI Stability:** Retains the 32-byte `TapeNode` / `RatJsonNode` layout across `v0.1.0`–`v0.3.0`.
+> **ABI Stability:** Retains the 32-byte `TapeNode` / `RatJsonNode` layout across `v0.1.0`–`v0.4.0`.
 
 ## Architecture
 
 ```text
-crates/json_core   (proved = True, #[total], SWAR + RFC 3629 UTF-8 + RFC 8259 + RFC 6901 + num + options + diff)
+crates/json_core   (proved = True, #[total], SWAR + RFC 3629 UTF-8 + RFC 8259 + RFC 6901 + JSONPath + num + options + diff)
    ├── crates/json_cli   (proved = True, o3 = True -> ratjson_o3 static PIE ELF)
-   └── crates/json_ffi   (proved = False, thin C-ABI layer -> libratjson.so, 19 exports)
+   └── crates/json_ffi   (proved = False, thin C-ABI layer -> libratjson.so, 20 exports)
           ├── bindings/c       (ratjson.h + dlopen smoke test)
-          ├── bindings/python  (stdlib ctypes + optional compiled _ratjson_c extension)
-          └── bindings/rust    (zero-dep dlopen/dlsym wrapper + bench binary)
+          ├── bindings/python  (stdlib ctypes + auto-loaded _ratjson_c extension / wheel)
+          └── bindings/rust    (zero-dep dlopen/dlsym wrapper + optional serde::Deserializer)
 ```
 
 ## Verification Matrix
 
 | Component | `proved` | What Is Verified | Notes |
 |---|---|---|---|
-| `crates/json_core` | `True` | AnTT proof of termination (`#[total]`), zero OOB/overflow/panic, `valid_tape` structural invariant (`start <= end <= input.len()`, container jump indices in bounds), plus all Wave 1, Wave 2, and v0.2 functional theorems (`Swar`, `Utf8`, `Parser`, `Grammar`, `RoundTrip`, `Num`) | Pure Rattle library; streaming zero-tape `validate` + flat tape `parse` + `ParseOptions` + `query_many` + `diff_tapes`; zero `unsafe`, zero custom axioms; `25/25` unit tests |
-| `crates/json_cli` (`ratjson_o3`) | `True` | Full machine-code `verdict` (`o3 = True`), static `x86_64-linux` PIE ELF (**zero `DT_NEEDED`**) | Subcommands: `validate`, `fmt`, `get` (`-p`/`--pointer`), `stats`, `validate-jsonl`, `stream`, `diff`, `bench`; `6/6` CLI tests |
+| `crates/json_core` | `True` | AnTT proof of termination (`#[total]`), zero OOB/overflow/panic, `valid_tape` structural invariant (`start <= end <= input.len()`, container jump indices in bounds), `query_jsonpath` index bounds (`all_lt (length tape.now.nodes) res`), plus all functional theorems (`Swar`, `Utf8`, `Parser`, `Grammar`, `RoundTrip`, `Num`) | Pure Rattle library; streaming zero-tape `validate` + flat tape `parse` + `ParseOptions` + `query_many` + `query_jsonpath` + `diff_tapes`; zero `unsafe`, zero custom axioms; `31/31` unit tests |
+| `crates/json_cli` (`ratjson_o3`) | `True` | Full machine-code `verdict` (`o3 = True`), static `x86_64-linux` PIE ELF (**zero `DT_NEEDED`**) | Subcommands: `validate`, `fmt`, `get` (`-p`/`--pointer`), `query`, `stats`, `validate-jsonl`, `stream`, `diff`, `bench`; `7/7` CLI tests |
 | `crates/json_ffi` (`libratjson.so`) | `False` | Thin forwarding layer calling verified `json_core` | Rattle's FFI rule mandates `proved = False` for `extern "C" fn` / `rattle_join`; no machine-code `verdict` covers the `.so` |
-| `bindings/{c,python,rust}` | N/A | Tested via `c_smoke_test` (`-std=c11 -Wall -Wextra -Werror -Wpedantic`), Python `unittest` (`18/18`), `_ratjson_c` tests (`11/11`), and `ratjson_test` (`12/12`) | Consumer bindings over `libratjson.so` (19 C exports) |
+| `bindings/{c,python,rust}` | N/A | Tested via `c_smoke_test` (`-std=c11 -Wall -Wextra -Werror -Wpedantic`), Python `unittest` (`22/22` auto `_ratjson_c` & `22/22` `RATJSON_NO_C_EXT=1`), Rust `cargo test` (`13/13` default zero-dep, `26/26` `--all-features` incl. `serde`) & Bazel `ratjson_test` (`13/13`) | Consumer bindings over `libratjson.so` (**20** C exports) |
 
 ### Proved Functional Correctness Theorems (`crates/json_core`)
 
@@ -41,6 +41,7 @@ All modules below verify at `proved = True` with zero `unproved`, zero custom ax
 | **`Grammar`** | [`specs/Grammar.antt`](crates/json_core/specs/Grammar.antt), [`proofs/RoundTrip.antt`](crates/json_core/proofs/RoundTrip.antt) | Declarative fuel-indexed RFC 8259 grammar (`JsonAst` / `JsonVal`, `rfc8259_value`, `rfc8259_doc`) and exact equivalence with executable parser/validator: `rfc8259_grammar_fuel_advances`, `rfc8259_grammar_equiv_spec_run`, `rfc8259_doc_equiv_spec_eval`, `validate_parse_rfc8259_equiv`, and `rfc8259_doc_valid`. |
 | **`RoundTrip`** | [`specs/RoundTrip.antt`](crates/json_core/specs/RoundTrip.antt), [`proofs/RoundTrip.antt`](crates/json_core/proofs/RoundTrip.antt) | Semantic & code-level compact round-trip (`indent == 0` only): `spec_scan_number_complete`, `spec_scan_string_complete`, `spec_scan_number_sound`, `spec_scan_string_sound`, `rfc8259_emit_ast_roundtrip`, `rfc8259_doc_emit_compact`, `spec_eval_emit_compact`, `tape_encodes_ast` / `well_formed_tape` / `tape_matches_doc`, `spec_tape_eval_well_formed`, `parser-parse_with_limits-returns-clause-well_formed`, `serialize-format_node_into-returns-clause-compact_eq`, `spec_format_node_compact_eq_emit`, `spec_format_compact_eq_emit`, `format_compact_roundtrip`, and end-to-end `parse_format_roundtrip` (`compact = format_compact(input, &t1) ≡ emit_compact v`, re-validation `Ok ()`, `rfc8259_doc compact limits ≡ Ok v`, and idempotence). |
 | **`Num`** | [`specs/Num.antt`](crates/json_core/specs/Num.antt), [`proofs/Num.antt`](crates/json_core/proofs/Num.antt) | Exact integer value equivalence for `parse_u64` / `parse_i64` (`dec_val_acc_positional`, `num-parse_u64-*`, `num-parse_i64-*`: strict RFC 8259 grammar, exact base-10 value in `ℕ` / `ℤ`, `-0 -> Ok(0)`, full `i64::MIN..=i64::MAX`, `ERR_INVALID_NUMBER` on syntax/overflow). See honest `parse_f64` boundary below. |
+| **`JsonPath`** | [`specs/Lib.antt`](crates/json_core/specs/Lib.antt), [`proofs/Lib.antt`](crates/json_core/proofs/Lib.antt), [`proofs/Invariants.antt`](crates/json_core/proofs/Invariants.antt) | Iterative, zero-recursion `query_jsonpath` / `query_jsonpath_with_cap` (`crates/json_core/src/jsonpath.rt`, 35 `#[total]` functions): proves output tape-index bounds `all_lt (length tape.now.nodes) res` (`all_lt-{nil,get,push,set}` + 3 postcondition proofs + 21 loop invariants), `DEFAULT_MAX_NODES` (`ERR_NODE_LIMIT`) cap enforcement, and strict `ERR_INVALID_JSONPATH` validation. Supports `$`, `.name` (ASCII ident/`-`/`$`/valid UTF-8 `>= 0x80`), `.*`, `[*]`, `['...']`, `["..."]` (escapes + UTF-16 surrogates), `[i]` (signed/negative), `[start:end]` (RFC 9535 / Python clamping, step 1), and recursive descent `..name`/`..['k']`/`..["k"]`/`..*`/`..[*]`/`..[i]`/`..[start:end]` in deduplicated document order (O(k log k) bottom-up mergesort & dedup fallback). |
 
 ### Honest Verification Boundaries
 
@@ -57,20 +58,20 @@ All modules below verify at `proved = True` with zero `unproved`, zero custom ax
 | **v0.1.0** | Shipped | Verified `json_core` (`proved = True`, `valid_tape`, `#[total]`), static PIE CLI `ratjson_o3`, `libratjson.so` (13 C exports), Python & Rust bindings, 318/318 `nst/JSONTestSuite`, up to 1,087.6 MB/s |
 | **v0.2** | Shipped (4/4 proved) | SWAR ↔ scalar `twin`, RFC 3629 UTF-8 output soundness, `validate` ↔ `parse` equivalence, declarative RFC 8259 grammar equivalence, and compact round-trip (`parse_format_roundtrip`) |
 | **v0.3** | Shipped (`v0.3.0`) | Multi-engine benchmarks (`simdjson v5.5.0`, `serde_json`, `sonic-rs`, `orjson`, `msgspec`, stdlib `json`, `jq`), compiled `_ratjson_c` beating stdlib `json.loads` (`1.12×–1.64×`), SWAR digit scanning + branchless `tzcnt`, verified `parse_u64`/`parse_i64` & bounded-proved `parse_f64` (`16B TapeNode` deferred for 32B ABI stability) |
-| **v0.4** | Shipped (except JSONPath) | Streaming `validate-jsonl` & `stream`, `ParseOptions` (`max_depth`/`max_nodes`/`--no-duplicate-keys`) across CLI/C/Python/Rust, `query_many` (`get -p` / `get_many`), structural `diff`; JSONPath subset remains planned |
-| **v0.5** | Planned | Prebuilt `x86_64-linux` GitHub Releases, `manylinux_x86_64` PyPI wheels, Rust `serde::Deserializer` / crates.io + CI, multi-arch tracking upstream Rattle |
+| **v0.4** | Shipped (`v0.4.0`, 4/4) | Streaming `validate-jsonl` & `stream`, `ParseOptions` (`max_depth`/`max_nodes`/`--no-duplicate-keys`) across CLI/C/Python/Rust, `query_many` (`get -p` / `get_many`), structural `diff`, and proved JSONPath subset (`all_lt`, `query`, `ratjson_query_jsonpath`, **20** C exports) |
+| **v0.5** | Partial | Prebuilt `x86_64-linux` Releases workflow (`v0.3.0`, `v0.4.0`), self-contained `cp312-linux_x86_64` wheel (`GLIBC_2.34`), Rust `serde::Deserializer` + crates.io metadata + GitHub Actions CI shipped; PyPI / crates.io registry uploads, older-glibc `manylinux` wheel, and multi-arch remain |
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full milestone checklist and verification boundary policy.
 
 ## Conformance (`nst/JSONTestSuite`)
 
-Executed all **318** cases in `test_parsing/` via [`bench/run_conformance.py`](bench/run_conformance.py) with `--cext-path` (`0.40s`, `0` diffs across all three engines):
+Executed all **318** cases in `test_parsing/` via [`bench/run_conformance.py`](bench/run_conformance.py) (`v0.4.0` CLI + Python `ctypes` `0.47s`; clean-venv wheel `auto_c_ext` and `RATJSON_NO_C_EXT=1` `318/318` with `0` diffs across all engines):
 
 | Target | `y_*` Accepted | `n_*` Rejected | `i_*` Accepted / Rejected | `y_*` `fmt` Round-Check | Crashes / Timeouts |
 |---|---:|---:|---:|---:|---:|
-| `ratjson_o3` CLI | **95 / 95** (100%) | **188 / 188** (100%) | 11 / 24 (35 total) | **95 / 95** (100%) | **0 / 0** |
+| `ratjson_o3` CLI (`v0.4.0`) | **95 / 95** (100%) | **188 / 188** (100%) | 11 / 24 (35 total) | **95 / 95** (100%) | **0 / 0** |
 | Python `ctypes` (`validate` / `parse` / `loads`) | **95 / 95** / **95 / 95** / **95 / 95** | **188 / 188** | 11 / 24 (`validate`/`parse` diffs: **0**) | — | **0 / 0** |
-| Python `_ratjson_c` (`validate` / `loads`) | **95 / 95** / **95 / 95** | **188 / 188** | 11 / 24 (`validate`/`loads` diffs: **0**) | — | **0 / 0** |
+| Python wheel auto `_ratjson_c` (`validate` / `loads`) | **95 / 95** / **95 / 95** | **188 / 188** | 11 / 24 (`validate`/`loads` diffs: **0**) | — | **0 / 0** |
 
 **`i_*` policy (identical across CLI, `ctypes`, and `_ratjson_c`):**
 - **Accepted (11):** 10 syntactically valid RFC 8259 large/overflow/underflow numbers (stored as lossless raw byte spans on the tape) and `i_structure_500_nested_arrays.json` (within `DEFAULT_MAX_DEPTH = 1024`).
@@ -134,16 +135,29 @@ Pointers queried: `twitter.json` (`631,515` B) → `/statuses/0/user/screen_name
 - **Vs `simdjson v5.5.0 (haswell)` AVX2:** `simdjson` `dom_parse` is **2.78×** faster on `twitter.json`, **2.13×** faster on `citm_catalog.json`, and essentially tied on float-heavy `canada.json` (`701.5` vs `708.6 MB/s`). `simdjson` `ondemand_validate` is **1.77×** / **1.36×** faster on `twitter.json` / `citm_catalog.json`, while `ratjson_o3` syntax-only `validate` leads on `canada.json` (`948.8` vs `643.1 MB/s`, **1.48×**) — noting that `simdjson` also unescapes strings and converts numbers during its walk. For a single early pointer, `simdjson` `ondemand_get` skips the remainder of the document (`4,601.7–5,918.5 MB/s`).
 - **Vs `jq` CLI:** `jq` figures include subprocess spawn and file I/O (2/10 iters), measuring `45.1–53.3 MB/s` (`jq empty`) and `25.6–39.0 MB/s` (`jq -c .`).
 
-## Binary Artifacts
+### Out-of-the-Box Python Wheel `loads()` (`v0.4.0`)
 
-Inspected on `x86_64` Linux via `stat`, `readelf -d`, and `nm -D --defined-only`:
+Measured inside a clean Python `3.12.3` venv installing `ratjson-0.4.0-cp312-cp312-linux_x86_64.whl` with **`RATJSON_LIB` and `PYTHONPATH` unset** (5 warmup / 50 measured iterations, median `ms`, decimal `MB/s = bytes / 1e6 / s`, equality checked against stdlib `json.loads`):
 
-| Artifact | Size (bytes) | Dynamic Tags | Exported `ratjson_*` Symbols |
+| Corpus | `ratjson.loads` (auto `_ratjson_c`) | stdlib `json.loads(bytes)` | Speedup vs stdlib | `RATJSON_NO_C_EXT=1` (`ctypes`) |
+|---|---:|---:|---:|---:|
+| `twitter.json` (`631,515` B) | **193.5 MB/s** (`3.263 ms`) | 157.5 MB/s (`4.010 ms`) | **1.23×** | 29.6 MB/s (`21.317 ms`) |
+| `canada.json` (`2,251,051` B) | **46.6 MB/s** (`48.268 ms`) | 41.4 MB/s (`54.318 ms`) | **1.13×** | 13.8 MB/s (`163.051 ms`) |
+| `citm_catalog.json` (`1,727,204` B) | **273.9 MB/s** (`6.305 ms`) | 168.2 MB/s (`10.268 ms`) | **1.63×** | 34.3 MB/s (`50.412 ms`) |
+
+## Binary Artifacts (`v0.4.0`)
+
+Inspected on `x86_64` Linux via `stat`, `readelf -d`/`-V`, and `nm -D --defined-only`:
+
+| Artifact | Size (bytes) | Dynamic Tags / Max `GLIBC_*` | Exported `ratjson_*` Symbols |
 |---|---:|---|---:|
-| `ratjson_o3` | 386,104 | **Zero `DT_NEEDED`** (`FLAGS_1: PIE`, static-PIE `x86-64`) | N/A |
-| `libratjson.so` | 276,592 | `NEEDED: [libc.so.6]`, `FLAGS: BIND_NOW`, `FLAGS_1: NOW NODELETE` | **19** |
+| `ratjson_o3` | 415,280 | **Zero `DT_NEEDED`** (`FLAGS_1: PIE`, static-PIE `x86-64`) | N/A |
+| `libratjson.so` | 294,256 | `NEEDED: [libc.so.6]`, `BIND_NOW`, `NOW NODELETE`, max **`GLIBC_2.34`** | **20** |
+| `ratjson-0.4.0-cp312-cp312-linux_x86_64.whl` | 145,195 | Bundles `libratjson.so` (`294,256` B) + `_ratjson_c.cpython-312-x86_64-linux-gnu.so` (`73,704` B), both max **`GLIBC_2.34`** | 7 zip members |
 
-Exported C-ABI symbols (`nm -D libratjson.so`, `RATJSON_VERSION = 0x000300`): `ratjson_buf_free`, `ratjson_buf_len`, `ratjson_buf_ptr`, `ratjson_diff`, `ratjson_doc_free`, `ratjson_doc_max_depth`, `ratjson_doc_node_count`, `ratjson_doc_nodes_ptr`, `ratjson_format`, `ratjson_parse`, `ratjson_parse_f64`, `ratjson_parse_i64`, `ratjson_parse_with_options`, `ratjson_query_many`, `ratjson_query_pointer`, `ratjson_unescape`, `ratjson_validate`, `ratjson_validate_with_options`, `ratjson_version`.
+Wheel SHA-256: `c79ba5fe89ae0b5dd7388ec2b397e60825554dfa5a086eb1f3a9e08dc9b76b76`.
+
+Exported C-ABI symbols (`nm -D libratjson.so`, `RATJSON_VERSION = 0x000400`): `ratjson_buf_free`, `ratjson_buf_len`, `ratjson_buf_ptr`, `ratjson_diff`, `ratjson_doc_free`, `ratjson_doc_max_depth`, `ratjson_doc_node_count`, `ratjson_doc_nodes_ptr`, `ratjson_format`, `ratjson_parse`, `ratjson_parse_f64`, `ratjson_parse_i64`, `ratjson_parse_with_options`, `ratjson_query_jsonpath`, `ratjson_query_many`, `ratjson_query_pointer`, `ratjson_unescape`, `ratjson_validate`, `ratjson_validate_with_options`, `ratjson_version`.
 
 ## Quickstart
 
@@ -154,6 +168,8 @@ ratjson_o3 validate --no-duplicate-keys --max-depth 64 --max-nodes 100000 data.j
 ratjson_o3 fmt --pretty 2 data.json
 ratjson_o3 get --raw statuses[0].user.screen_name twitter.json
 ratjson_o3 get -p /statuses/0/user/screen_name -p /search_metadata/count twitter.json
+ratjson_o3 query --count '$.statuses[*].user.screen_name' twitter.json
+ratjson_o3 query --raw '$.statuses[0:2].user.screen_name' twitter.json
 ratjson_o3 stats data.json
 ratjson_o3 validate-jsonl --no-duplicate-keys events.jsonl
 ratjson_o3 stream --pointer /id --raw events.jsonl
@@ -161,7 +177,7 @@ ratjson_o3 diff a.json b.json
 ratjson_o3 bench --iters 50 --mode parse twitter.json
 ```
 
-### C (`bindings/c/ratjson.h`, 19 exports)
+### C (`bindings/c/ratjson.h`, 20 exports)
 
 ```c
 #include "ratjson.h"
@@ -170,7 +186,7 @@ ratjson_o3 bench --iters 50 --mode parse twitter.json
 #include <string.h>
 
 int main(void) {
-    const char *src = "{\"user\":{\"name\":\"ada\"},\"n\":-42,\"x\":3.5}";
+    const char *src = "{\"user\":{\"name\":\"ada\"},\"items\":[{\"id\":1},{\"id\":2}],\"n\":-42,\"x\":3.5}";
     uint32_t err_code = 0;
     size_t err_off = 0;
     RatJsonDoc *doc = ratjson_parse_with_options(
@@ -187,6 +203,14 @@ int main(void) {
     size_t out_idx[2] = {0, 0};
     uint32_t out_rc[2] = {0, 0};
     ratjson_query_many(doc, (const uint8_t *)src, strlen(src), ptrs, lens, 2, out_idx, out_rc);
+
+    const char *jp = "$.items[*].id";
+    size_t jp_idx[8] = {0};
+    size_t jp_count = 0;
+    ratjson_query_jsonpath(
+        doc, (const uint8_t *)src, strlen(src),
+        (const uint8_t *)jp, strlen(jp), jp_idx, 8, &jp_count);
+    /* Pass out_indices = NULL, out_cap = 0 for a 2-pass count query. */
     ratjson_doc_free(doc);
 
     int64_t iv = 0;
@@ -196,7 +220,7 @@ int main(void) {
 
     uint32_t eq = 0;
     RatJsonBuf *diff_buf = NULL;
-    const char *b = "{\"user\":{\"name\":\"grace\"},\"n\":-42,\"x\":3.5}";
+    const char *b = "{\"user\":{\"name\":\"grace\"},\"items\":[{\"id\":1},{\"id\":2}],\"n\":-42,\"x\":3.5}";
     if (ratjson_diff((const uint8_t *)src, strlen(src),
                      (const uint8_t *)b, strlen(b), &eq, &diff_buf) == RATJSON_ERR_OK) {
         fwrite(ratjson_buf_ptr(diff_buf), 1, ratjson_buf_len(diff_buf), stdout);
@@ -207,7 +231,11 @@ int main(void) {
 }
 ```
 
-### Python (`bindings/python`, stdlib `ctypes` + optional `_ratjson_c`)
+### Python (`bindings/python`, self-contained wheel or `ctypes`)
+
+```bash
+pip install ratjson-0.4.0-cp312-cp312-linux_x86_64.whl   # requires glibc >= 2.34, Python 3.12 x86_64
+```
 
 ```python
 import ratjson
@@ -218,16 +246,18 @@ assert ratjson.validate(raw, reject_duplicate_keys=True)
 with ratjson.parse(raw, max_depth=64, max_nodes=1024, reject_duplicate_keys=True) as doc:
     print(doc.get("/user/name"))                          # "ada"
     print(doc.get_many(["/user/name", "/missing"], allow_missing=True))
+    print(doc.jsonpath("$.scores[-2:]"))                  # [2, 3]
     print(doc.fmt(indent=2).decode())
 
+print(ratjson.jsonpath(raw, "$..name"))                   # ["ada"]
 print(ratjson.diff(raw, b'{"user": {"name": "grace"}, "scores": [1, 2, 3]}'))
 print(ratjson.parse_i64(b"-42"), ratjson.parse_f64(b"-0.0"))
-print(ratjson.loads(raw))
+print(ratjson.has_c_ext(), ratjson.loads(raw))            # auto-uses _ratjson_c unless RATJSON_NO_C_EXT=1
 ```
 
-For eager `loads()` faster than CPython's stdlib `json.loads`, build the optional C-API extension in [`bindings/python/c_ext/README.md`](bindings/python/c_ext/README.md) (requires Python 3.12 + `python3-dev`).
+Set `RATJSON_NO_C_EXT=1` to force the pure `ctypes` path. See [`bindings/python/c_ext/README.md`](bindings/python/c_ext/README.md) for wheel bundling (`RATJSON_BUNDLE_LIB`), `load_library()`, and standalone `_ratjson_c` builds.
 
-### Rust (`bindings/rust`, zero external crates)
+### Rust (`bindings/rust`, zero default deps + optional `serde`)
 
 ```rust
 use ratjson::{Library, ParseOptions};
@@ -235,17 +265,35 @@ use ratjson::{Library, ParseOptions};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lib = Library::open_default()?;
     let opts = ParseOptions { max_depth: 64, max_nodes: 1024, reject_duplicate_keys: true };
-    let input = br#"{"hello":"world","n":7}"#;
+    let input = br#"{"hello":"world","items":[{"id":1},{"id":2}],"n":7}"#;
     let doc = lib.parse_with_options(input, opts)?;
     let hits = doc.query_many(&["/hello", "/n"])?;
-    println!("{} ({} nodes)", hits[0].as_ref().unwrap().unescaped_string()?, doc.node_count());
+    let ids = doc.jsonpath("$.items[*].id")?;
+    println!("{} ({} nodes, {} matches)", hits[0].as_ref().unwrap().unescaped_string()?, doc.node_count(), ids.len());
 
-    let (is_equal, patch) = lib.diff(input, br#"{"hello":"rust","n":7}"#)?;
+    let (is_equal, patch) = lib.diff(input, br#"{"hello":"rust","items":[{"id":1},{"id":2}],"n":7}"#)?;
     println!("equal={is_equal} diff={}", patch.as_str()?);
     println!("{} {}", lib.parse_i64(b"-42")?, lib.parse_f64(b"3.5")?);
     Ok(())
 }
 ```
+
+With `features = ["serde"]` (`bindings/rust/src/serde_de.rs`, `#![forbid(unsafe_code)]`, zero-copy `&'de str` on unescaped strings/keys; see [`bindings/rust/README.md`](bindings/rust/README.md)):
+
+```rust
+use ratjson::Library;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct User<'a> { name: &'a str, score: u64 }
+
+let lib = Library::open_default()?;
+let user: User<'_> = lib.from_slice(br#"{"name":"ada","score":99}"#)?;
+```
+
+## CI
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on `ubuntu-24.04` (`permissions: contents: read`, verifying `SHA256SUMS.txt` before loading artifacts) across three jobs: `c` (CLI + strict `c_smoke_test`), `python` (Python 3.12 `ctypes` with `RATJSON_NO_C_EXT=1` + compiled `_ratjson_c`), and `rust` (`cargo test` default, `--all-features`, and `cargo package --list --allow-dirty`). It defaults to `release_tag: v0.4.0` (covering `ratjson_query_jsonpath` once the `v0.4.0` release is published).
 
 ## Build & Test
 
@@ -263,6 +311,7 @@ export RATJSON_REMOTE_WORKSPACE=/workspace/ratjson
 ./scripts/remote_build.sh bazel build //:ratjson //:ratjson_o3 //:libratjson.so
 ./scripts/remote_build.sh bazel test --test_output=errors //crates/json_core:json_core_test //crates/json_cli:cli_test //bindings/c:c_smoke_test //bindings/rust:ratjson_test
 ./scripts/remote_build.sh exec env RATJSON_LIB=/workspace/ratjson/bazel-bin/crates/json_ffi/libratjson.so PYTHONPATH=/workspace/ratjson/bindings/python python3 -m unittest discover -s bindings/python/tests -v
+./scripts/remote_build.sh exec env RATJSON_LIB=/workspace/ratjson/bazel-bin/crates/json_ffi/libratjson.so cargo test --manifest-path bindings/rust/Cargo.toml --all-features
 ```
 
 ### Conformance & Benchmarks

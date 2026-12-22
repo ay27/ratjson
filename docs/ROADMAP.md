@@ -31,31 +31,33 @@ Benchmarked `ratjson` honestly against industrial parsers and optimized verified
 - [x] Head-to-head comparison vs `serde_json` (`1.0.157`), `sonic-rs` (`0.5.12`, default `x86_64` target-cpu), `orjson` (`3.13.0`), `msgspec` (`0.23.0`), stdlib `json`, and `jq` (`1.7`, subprocess spawn overhead noted) — results recorded in [`README.md`](../README.md#real-corpora-benchmarks-v030)
 - [x] Built and benchmarked `bindings/python/c_ext/` (`_ratjson_c` `0.3.0`, Python 3.12 + `python3-dev`) — beats stdlib `json.loads(bytes)` on all 3 corpora (`1.12×–1.64×`), passes `11/11` unit tests and `318/318` `JSONTestSuite`; details in [`bindings/python/c_ext/README.md`](../bindings/python/c_ext/README.md)
 - [x] SWAR digit scanning + branchless `tzcnt` (`first_hi_byte`) + inline 0/1-space `skip_ws` fast path (`swar-non_digit_lanes-returns-clause-lanes`, `swar-skip_digits_swar-returns-clause-scalar_eq`) — lifted `ratjson_o3` `canada.json` `validate` from `555.9` (`v0.1.0`) / `660.6` (`v0.2`) to `948.8 MB/s`
-- [ ] Compact 16-byte `TapeNode` layout — **deferred / won't-do** (keeping 32-byte `TapeNode` / `RatJsonNode` for C-ABI stability across `v0.1.0`–`v0.3.0`)
+- [ ] Compact 16-byte `TapeNode` layout — **deferred / won't-do** (keeping 32-byte `TapeNode` / `RatJsonNode` for C-ABI stability across `v0.1.0`–`v0.4.0`)
 - [x] Verified numeric decoders (`parse_u64`, `parse_i64`, `parse_f64` in [`specs/Num.antt`](../crates/json_core/specs/Num.antt) & [`proofs/Num.antt`](../crates/json_core/proofs/Num.antt)) — `parse_u64`/`parse_i64` prove exact base-10 value equality in `ℕ` / `ℤ` (`-0 -> Ok(0)`); `parse_f64` (128-bit Eisel-Lemire + exact `BigUint` fallback) proves `#[total]`, RFC 8259 syntax, finite non-NaN output, and sign-bit preservation, while exact IEEE-754 binary64 RNE rounding is tested bit-for-bit (`to_bits()` + 2,072-case Python cross-check)
 
-## v0.4 — Production Features (Shipped in v0.3.0; JSONPath Remaining)
+## v0.4 — Production Features (Shipped in v0.4.0, 4/4)
 
-Expanded streaming, safety limits, batch queries, and structural diff while keeping per-operation `#[total]` termination guarantees:
+Expanded streaming, safety limits, batch queries, structural diff, and JSONPath while keeping per-operation `#[total]` termination guarantees:
 
 - [x] NDJSON / JSONL streaming engine (`validate_jsonl_line`, CLI `validate-jsonl` and `stream`, constant memory via `read_until(b'\n')`, preserves invalid UTF-8 bytes for `ERR_INVALID_UTF8`)
 - [x] `ParseOptions` / `ParseLimits` exposure across C-ABI (`ratjson_validate_with_options`, `ratjson_parse_with_options`), Python (`max_depth`, `max_nodes`, `reject_duplicate_keys`), Rust (`ParseOptions`), and CLI (`--max-depth`, `--max-nodes`, `--no-duplicate-keys`), with strict duplicate-key rejection (`ERR_DUPLICATE_KEY = 15`, anti-smuggling)
 - [x] Batch multi-pointer extraction (`query_many`, `ratjson_query_many`, CLI `get -p`/`--pointer`, Python `doc.get_many`, Rust `doc.query_many`) and structural diff (`diff_tapes`, `format_diff_json`, `ratjson_diff`, CLI `diff`, Python `diff`, Rust `lib.diff`)
-- [ ] JSONPath subset (`$.items[*].id`) — remaining / planned
+- [x] JSONPath subset (`crates/json_core/src/jsonpath.rt`, `ERR_INVALID_JSONPATH = 16`, 35 `#[total]` iterative functions proved `all_lt (length tape.now.nodes) res` via [`specs/Lib.antt`](../crates/json_core/specs/Lib.antt), [`proofs/Lib.antt`](../crates/json_core/proofs/Lib.antt), and [`proofs/Invariants.antt`](../crates/json_core/proofs/Invariants.antt)): supports `$`, `.name`, `.*`, `[*]`, `['...']`/`["..."]` (escapes + UTF-16 surrogates), signed `[i]`, `[start:end]` (step 1), and recursive descent `..` in deduplicated document order; exposed as CLI `query`, 20th C export `ratjson_query_jsonpath`, Python `doc.jsonpath`/`doc.jsonpath_indices`/`ratjson.jsonpath`, and Rust `Document::jsonpath`/`jsonpath_bytes`
 
-## v0.5 — Distribution & Ecosystem (Planned)
+## v0.5 — Distribution & Ecosystem (In Progress)
 
 Make verified binaries and bindings straightforward to consume across toolchains:
 
-- [ ] Prebuilt `x86_64-linux` GitHub Releases (static CLI, `libratjson.so`, `ratjson.h`, SHA-256, AnTT verdict summary)
-- [ ] `manylinux_x86_64` PyPI wheels bundling `libratjson.so` + compiled `_ratjson_c`
-- [ ] Rust crates.io polish + `serde::Deserializer` bridge + `cargo test` CI
+- [x] Prebuilt `x86_64-linux` GitHub Releases (`v0.3.0` shipped; `v0.4.0` release artifacts built & verified: static CLI, `libratjson.so`, `ratjson.h`, SHA-256, `20` C exports; `.github/workflows/ci.yml` targets `v0.4.0` once tagged/published)
+- [x] Self-contained `cp312-linux_x86_64` wheel (`ratjson-0.4.0-cp312-cp312-linux_x86_64.whl`, `145,195` B, bundling `libratjson.so` + `_ratjson_c`, both max `GLIBC_2.34`) with auto-accelerated `ratjson.loads()` and `RATJSON_NO_C_EXT=1` fallback
+- [x] Rust `serde::Deserializer` (`features = ["serde"]`, `#![forbid(unsafe_code)]`, zero-copy `&'de str` on unescaped strings/keys, `float_roundtrip` dev-dep note for `canada.json`), crates.io metadata in [`bindings/rust/Cargo.toml`](../bindings/rust/Cargo.toml), and GitHub Actions CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml))
+- [ ] Older-glibc `manylinux_x86_64` wheel + PyPI upload (current self-contained wheel requires `GLIBC_2.34`)
+- [ ] crates.io registry upload for `ratjson`
 - [ ] Multi-arch (`aarch64-linux` / macOS) tracking upstream Rattle; narrow `json_ffi` unproved boundary as Rattle evolves
 
 ## Verification Boundary Policy
 
 | Component | Target Status | Policy |
 |---|---|---|
-| `crates/json_core` | `proved = True` | Never regress; all new fast-paths and decoders carry proofs |
-| `crates/json_cli` | `proved = True` | Full machine-code `verdict` (`o3 = True`), static `x86_64-linux` PIE ELF (`386,104` bytes at v0.3.0) |
-| `crates/json_ffi` | `proved = False` | Required by Rattle for `extern "C" fn` / `rattle_join`; no machine-code `verdict` covers `libratjson.so` (`276,592` bytes, 19 exports at v0.3.0) today — narrow as Rattle evolves |
+| `crates/json_core` | `proved = True` | Never regress; all new fast-paths, decoders, and JSONPath evaluators carry proofs (`31/31` unit tests at `v0.4.0`) |
+| `crates/json_cli` | `proved = True` | Full machine-code `verdict` (`o3 = True`), static `x86_64-linux` PIE ELF (`415,280` bytes, `7/7` CLI tests at `v0.4.0`) |
+| `crates/json_ffi` | `proved = False` | Required by Rattle for `extern "C" fn` / `rattle_join`; no machine-code `verdict` covers `libratjson.so` (`294,256` bytes, **20** exports, max `GLIBC_2.34` at `v0.4.0`) today — narrow as Rattle evolves |
