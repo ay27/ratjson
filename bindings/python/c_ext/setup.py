@@ -1,4 +1,4 @@
-"""Optional build script for the _ratjson_c CPython C-API template."""
+"""Optional build script for the _ratjson_c CPython C-API extension."""
 
 from pathlib import Path
 from setuptools import Extension, setup
@@ -15,8 +15,8 @@ ext = Extension(
 )
 
 setup(
-    name="ratjson-c-ext-template",
-    version="0.1.0",
-    description="Optional CPython C-API extension template for libratjson.so",
+    name="ratjson-c-ext",
+    version="0.3.0",
+    description="Optional CPython C-API extension for libratjson.so (RATJSON_VERSION 0x000300)",
     ext_modules=[ext],
 )

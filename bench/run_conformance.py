@@ -205,14 +205,69 @@ def python_worker_main(python_path: str, lib_path: str) -> int:
     return 0
 
 
+def cext_worker_main(cext_path: str, lib_path: str) -> int:
+    """Persistent worker running _ratjson_c C-extension against JSON files."""
+    sys.path.insert(0, cext_path)
+    os.environ["RATJSON_LIB"] = lib_path
+    import _ratjson_c  # type: ignore
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        file_path = Path(req["path"])
+        run_loads = bool(req.get("run_loads", True))
+        raw = file_path.read_bytes()
+
+        out: Dict[str, Any] = {
+            "validate": "unknown",
+            "loads": "skipped",
+            "error": None,
+            "loads_error": None,
+        }
+
+        try:
+            valid = bool(_ratjson_c.validate(raw))
+            out["validate"] = "accept" if valid else "reject"
+        except Exception as exc:  # noqa: BLE001
+            out["validate"] = "exception"
+            out["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:240])
+
+        if run_loads:
+            try:
+                _ = _ratjson_c.loads(raw)
+                out["loads"] = "accept"
+            except ValueError as exc:
+                out["loads"] = "reject"
+                out["loads_error"] = str(exc)[:240]
+            except Exception as exc:  # noqa: BLE001
+                out["loads"] = "exception"
+                out["loads_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:240])
+
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
 class PythonWorkerClient:
     """Manages a crash-isolated Python binding worker subprocess."""
 
-    def __init__(self, script_path: str, python_path: str, lib_path: str, timeout: float):
+    def __init__(
+        self,
+        script_path: str,
+        python_path: str,
+        lib_path: str,
+        timeout: float,
+        worker_flag: str = "--_py-worker",
+        path_flag: str = "--python-path",
+    ):
         self.script_path = script_path
         self.python_path = python_path
         self.lib_path = lib_path
         self.timeout = timeout
+        self.worker_flag = worker_flag
+        self.path_flag = path_flag
         self.proc: Optional[subprocess.Popen[bytes]] = None
 
     def _start(self) -> None:
@@ -221,8 +276,8 @@ class PythonWorkerClient:
             [
                 sys.executable,
                 self.script_path,
-                "--_py-worker",
-                "--python-path",
+                self.worker_flag,
+                self.path_flag,
                 self.python_path,
                 "--lib",
                 self.lib_path,
@@ -315,7 +370,13 @@ class PythonWorkerClient:
                     pass
 
 
-def summarize_results(cases: List[Dict[str, Any]], check_cli: bool, check_py: bool, check_fmt: bool) -> Dict[str, Any]:
+def summarize_results(
+    cases: List[Dict[str, Any]],
+    check_cli: bool,
+    check_py: bool,
+    check_fmt: bool,
+    check_cext: bool = False,
+) -> Dict[str, Any]:
     counts: Dict[str, int] = {"y": 0, "n": 0, "i": 0, "other": 0}
     for c in cases:
         counts[c["category"]] = counts.get(c["category"], 0) + 1
@@ -470,6 +531,82 @@ def summarize_results(cases: List[Dict[str, Any]], check_cli: bool, check_py: bo
             "timeouts": py_timeouts,
         }
 
+    if check_cext:
+        ce_y_val_pass = 0
+        ce_y_val_fail: List[str] = []
+        ce_y_loads_pass = 0
+        ce_y_loads_fail: List[str] = []
+        ce_n_val_reject = 0
+        ce_n_val_fail: List[str] = []
+        ce_n_loads_reject = 0
+        ce_n_loads_fail: List[str] = []
+        ce_i_accept: List[str] = []
+        ce_i_reject: List[str] = []
+        ce_i_loads_reject: List[str] = []
+        ce_val_loads_mismatch: List[str] = []
+        ce_crashes: List[str] = []
+        ce_timeouts: List[str] = []
+
+        for c in cases:
+            name = c["name"]
+            cat = c["category"]
+            r = c["cext"]
+            if r.get("crash"):
+                ce_crashes.append(name)
+            if r.get("timeout"):
+                ce_timeouts.append(name)
+            if r["validate"] in ("accept", "reject") and r["loads"] in ("accept", "reject"):
+                if r["validate"] != r["loads"]:
+                    ce_val_loads_mismatch.append(name)
+
+            if cat == "y":
+                if r["validate"] == "accept":
+                    ce_y_val_pass += 1
+                else:
+                    ce_y_val_fail.append(name)
+                if r["loads"] == "accept":
+                    ce_y_loads_pass += 1
+                else:
+                    ce_y_loads_fail.append(name)
+            elif cat == "n":
+                if r["validate"] == "reject":
+                    ce_n_val_reject += 1
+                else:
+                    ce_n_val_fail.append(name)
+                if r["loads"] == "reject":
+                    ce_n_loads_reject += 1
+                else:
+                    ce_n_loads_fail.append(name)
+            elif cat == "i":
+                if r["validate"] == "accept":
+                    ce_i_accept.append(name)
+                    if r["loads"] != "accept":
+                        ce_i_loads_reject.append(name)
+                elif r["validate"] == "reject":
+                    ce_i_reject.append(name)
+
+        summary["cext"] = {
+            "y_validate_pass": ce_y_val_pass,
+            "y_validate_fail": ce_y_val_fail,
+            "y_loads_pass": ce_y_loads_pass,
+            "y_loads_fail": ce_y_loads_fail,
+            "y_total": counts["y"],
+            "n_validate_reject": ce_n_val_reject,
+            "n_validate_fail": ce_n_val_fail,
+            "n_loads_reject": ce_n_loads_reject,
+            "n_loads_fail": ce_n_loads_fail,
+            "n_total": counts["n"],
+            "i_accept": len(ce_i_accept),
+            "i_reject": len(ce_i_reject),
+            "i_total": counts["i"],
+            "i_accept_files": ce_i_accept,
+            "i_reject_files": ce_i_reject,
+            "i_accept_but_loads_fail": ce_i_loads_reject,
+            "validate_loads_mismatch": ce_val_loads_mismatch,
+            "crashes": ce_crashes,
+            "timeouts": ce_timeouts,
+        }
+
     return summary
 
 
@@ -529,6 +666,34 @@ def print_scorecard(summary: Dict[str, Any], check_fmt: bool) -> None:
                 print("  NOTE %s: %s" % (key, ", ".join(items)))
 
 
+    if "cext" in summary:
+        ce = summary["cext"]
+        print("\n[Python _ratjson_c C-extension]")
+        print("  y_* validate accepted : %d / %d" % (ce["y_validate_pass"], ce["y_total"]))
+        print("  y_* loads succeeded   : %d / %d" % (ce["y_loads_pass"], ce["y_total"]))
+        print("  n_* validate rejected : %d / %d" % (ce["n_validate_reject"], ce["n_total"]))
+        print("  n_* loads rejected    : %d / %d" % (ce["n_loads_reject"], ce["n_total"]))
+        print(
+            "  i_* accepted/rejected : %d / %d (total %d)"
+            % (ce["i_accept"], ce["i_reject"], ce["i_total"])
+        )
+        print("  validate/loads diffs  : %d" % len(ce["validate_loads_mismatch"]))
+        print("  crashes / timeouts    : %d / %d" % (len(ce["crashes"]), len(ce["timeouts"])))
+        for key in (
+            "y_validate_fail",
+            "y_loads_fail",
+            "n_validate_fail",
+            "n_loads_fail",
+            "validate_loads_mismatch",
+            "i_accept_but_loads_fail",
+            "crashes",
+            "timeouts",
+        ):
+            items = ce.get(key, [])
+            if items:
+                print("  NOTE %s: %s" % (key, ", ".join(items)))
+
+
 def is_all_ok(summary: Dict[str, Any]) -> bool:
     if "cli" in summary:
         c = summary["cli"]
@@ -553,6 +718,18 @@ def is_all_ok(summary: Dict[str, Any]) -> bool:
             or p["timeouts"]
         ):
             return False
+    if "cext" in summary:
+        ce = summary["cext"]
+        if (
+            ce["y_validate_fail"]
+            or ce["y_loads_fail"]
+            or ce["n_validate_fail"]
+            or ce["n_loads_fail"]
+            or ce["validate_loads_mismatch"]
+            or ce["crashes"]
+            or ce["timeouts"]
+        ):
+            return False
     return True
 
 
@@ -561,6 +738,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--suite-dir", default=DEFAULT_SUITE_DIR)
     parser.add_argument("--cli", default=DEFAULT_CLI)
     parser.add_argument("--python-path", default=DEFAULT_PYTHON_PATH)
+    parser.add_argument("--cext-path", default=None)
     parser.add_argument("--lib", default=DEFAULT_LIB)
     parser.add_argument("--out", default=DEFAULT_OUT)
     parser.add_argument("--timeout", type=float, default=10.0)
@@ -568,11 +746,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--skip-python", action="store_true")
     parser.add_argument("--skip-fmt", action="store_true")
     parser.add_argument("--_py-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--_cext-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     if args._py_worker:
         return python_worker_main(
             str(Path(args.python_path).resolve()),
+            str(Path(args.lib).resolve()),
+        )
+    if args._cext_worker:
+        return cext_worker_main(
+            str(Path(args.cext_path).resolve()),
             str(Path(args.lib).resolve()),
         )
 
@@ -588,16 +772,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     check_cli = not args.skip_cli
     check_py = not args.skip_python
+    check_cext = bool(args.cext_path)
     check_fmt = check_cli and not args.skip_fmt
 
     cli_path = str(Path(args.cli).resolve())
     python_path = str(Path(args.python_path).resolve())
+    cext_path = str(Path(args.cext_path).resolve()) if check_cext else ""
     lib_path = str(Path(args.lib).resolve())
 
     if check_cli and not Path(cli_path).is_file():
         print("Error: CLI binary not found: %s" % cli_path, file=sys.stderr)
         return 2
-    if check_py and not Path(lib_path).is_file():
+    if (check_py or check_cext) and not Path(lib_path).is_file():
         print("Error: shared library not found: %s" % lib_path, file=sys.stderr)
         return 2
 
@@ -605,6 +791,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     if check_py:
         py_worker = PythonWorkerClient(
             str(Path(__file__).resolve()), python_path, lib_path, args.timeout
+        )
+
+    cext_worker: Optional[PythonWorkerClient] = None
+    if check_cext:
+        cext_worker = PythonWorkerClient(
+            str(Path(__file__).resolve()),
+            cext_path,
+            lib_path,
+            args.timeout,
+            worker_flag="--_cext-worker",
+            path_flag="--cext-path",
         )
 
     cases: List[Dict[str, Any]] = []
@@ -626,13 +823,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 entry["python"] = py_worker.run_case(
                     file_path, run_loads=(cat in ("y", "i"))
                 )
+            if cext_worker is not None:
+                entry["cext"] = cext_worker.run_case(file_path, run_loads=True)
             cases.append(entry)
     finally:
         if py_worker is not None:
             py_worker.close()
+        if cext_worker is not None:
+            cext_worker.close()
 
     elapsed_s = time.monotonic() - started
-    summary = summarize_results(cases, check_cli, check_py, check_fmt)
+    summary = summarize_results(cases, check_cli, check_py, check_fmt, check_cext)
     summary["elapsed_s"] = round(elapsed_s, 3)
 
     print_scorecard(summary, check_fmt)

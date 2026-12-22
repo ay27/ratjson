@@ -1,23 +1,30 @@
 /*
- * Optional CPython C-API extension template for ratjson.
+ * Optional CPython C-API extension for ratjson (v0.3.0 / RATJSON_VERSION 0x000300).
  *
  * Loads libratjson.so dynamically via dlopen/dlsym and builds PyObject trees
- * directly from the flat RatJsonNode tape using an explicit heap stack (no C
- * recursion, avoiding stack overflow on deeply nested JSON).
+ * directly from the flat RatJsonNode tape using an explicit stack (inline for
+ * depth <= 64, heap-grown for deeper documents; no C recursion).
  *
- * NOTE: Not built inside minimal containers without Python.h. For zero-build
- * usage, prefer the stdlib ctypes package in bindings/python/ratjson/.
+ * For zero-build usage, prefer the stdlib ctypes package in bindings/python/ratjson/.
  */
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "ratjson.h"
+
+#define RATJSON_C_EXT_VERSION "0.3.0"
+#define RATJSON_INLINE_STACK_CAP 64
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(RATJSON_VERSION == 0x000300u, "ratjson.h must expose RATJSON_VERSION 0x000300");
+#endif
 
 typedef uint32_t (*fn_version_t)(void);
 typedef uint32_t (*fn_validate_t)(const uint8_t *, size_t, size_t *);
@@ -111,39 +118,132 @@ static int ensure_loaded(void) {
 
 typedef struct {
     int is_object;
+    Py_ssize_t list_idx;
+    Py_ssize_t list_cap;
     PyObject *container;
     PyObject *pending_key;
 } Frame;
 
-static PyObject *decode_string_node(const uint8_t *data, const RatJsonNode *node) {
-    const uint8_t *raw = data + node->start;
+static inline PyObject *new_ref_immortal_safe(PyObject *obj) {
+    Py_INCREF(obj);
+    return obj;
+}
+
+static inline PyObject *new_dict_presized(uint32_t count, size_t remaining_nodes) {
+#if !defined(Py_LIMITED_API) && PY_VERSION_HEX >= 0x03060000
+    if (count > 0 && (size_t)count <= remaining_nodes / 2 &&
+        remaining_nodes / 2 <= (size_t)PY_SSIZE_T_MAX) {
+        return _PyDict_NewPresized((Py_ssize_t)count);
+    }
+#else
+    (void)count;
+    (void)remaining_nodes;
+#endif
+    return PyDict_New();
+}
+
+static inline PyObject *new_list_presized(
+    uint32_t count, size_t remaining_nodes, Py_ssize_t *out_cap) {
+    if (count > 0 && (size_t)count <= remaining_nodes &&
+        remaining_nodes <= (size_t)PY_SSIZE_T_MAX) {
+        Py_ssize_t cap = (Py_ssize_t)count;
+        PyObject *list = PyList_New(cap);
+        if (list == NULL) {
+            return NULL;
+        }
+        *out_cap = cap;
+        return list;
+    }
+    *out_cap = 0;
+    return PyList_New(0);
+}
+
+static PyObject *decode_string_node(
+    const uint8_t *data, size_t data_len, const RatJsonNode *node) {
+    if (node->start > node->end || node->end > data_len) {
+        PyErr_Format(
+            PyExc_ValueError,
+            "ratjson invalid string span [%zu, %zu) for input length %zu",
+            node->start,
+            node->end,
+            data_len);
+        return NULL;
+    }
     size_t raw_len = node->end - node->start;
+    if (raw_len == 0) {
+        return PyUnicode_FromStringAndSize("", 0);
+    }
+    const uint8_t *raw = data + node->start;
     if ((node->flags & RATJSON_FLAG_HAS_ESCAPE) == 0) {
         return PyUnicode_FromStringAndSize((const char *)raw, (Py_ssize_t)raw_len);
     }
     RatJsonBuf *buf = NULL;
-    uint32_t err = g_api.unescape(raw_len ? raw : NULL, raw_len, &buf);
+    uint32_t err = g_api.unescape(raw, raw_len, &buf);
     if (err != RATJSON_ERR_OK || buf == NULL) {
         if (buf != NULL) {
             g_api.buf_free(buf);
         }
-        PyErr_Format(PyExc_ValueError, "ratjson unescape error %u at offset %zu", err, node->start);
+        PyErr_Format(PyExc_ValueError, "ratjson error %u at byte offset %zu", err, node->start);
         return NULL;
     }
+    size_t out_len = g_api.buf_len(buf);
+    const uint8_t *out_ptr = g_api.buf_ptr(buf);
     PyObject *obj = PyUnicode_FromStringAndSize(
-        (const char *)g_api.buf_ptr(buf), (Py_ssize_t)g_api.buf_len(buf));
+        out_len ? (const char *)out_ptr : "", (Py_ssize_t)out_len);
     g_api.buf_free(buf);
     return obj;
 }
 
-static PyObject *decode_number_node(const uint8_t *data, const RatJsonNode *node) {
+static PyObject *decode_number_node(
+    const uint8_t *data, size_t data_len, const RatJsonNode *node) {
+    if (node->start > node->end || node->end > data_len) {
+        PyErr_Format(
+            PyExc_ValueError,
+            "ratjson invalid number span [%zu, %zu) for input length %zu",
+            node->start,
+            node->end,
+            data_len);
+        return NULL;
+    }
     size_t n = node->end - node->start;
+    if (n == 0) {
+        PyErr_Format(PyExc_ValueError, "ratjson error %u at byte offset %zu",
+                     RATJSON_ERR_INVALID_NUMBER, node->start);
+        return NULL;
+    }
+    const uint8_t *p = data + node->start;
+
+    if ((node->flags & RATJSON_FLAG_IS_FLOAT) == 0) {
+        int neg = 0;
+        size_t pos = 0;
+        if (p[0] == '-') {
+            neg = 1;
+            pos = 1;
+        }
+        size_t digits = n - pos;
+        if (digits >= 1 && digits <= 18 && !(digits > 1 && p[pos] == '0')) {
+            int64_t acc = 0;
+            int ok = 1;
+            for (size_t i = pos; i < n; i++) {
+                uint8_t c = p[i];
+                if (c < '0' || c > '9') {
+                    ok = 0;
+                    break;
+                }
+                acc = acc * 10 + (int64_t)(c - '0');
+            }
+            if (ok) {
+                return PyLong_FromLongLong(neg ? -acc : acc);
+            }
+        }
+    }
+
     char stack_buf[64];
     char *tmp = (n < sizeof(stack_buf)) ? stack_buf : (char *)malloc(n + 1);
     if (tmp == NULL) {
         return PyErr_NoMemory();
     }
-    memcpy(tmp, data + node->start, n);
+    memcpy(tmp, p, n);
     tmp[n] = '\0';
 
     PyObject *obj = NULL;
@@ -167,23 +267,25 @@ static PyObject *build_subtree(
     const RatJsonNode *nodes,
     size_t node_count,
     const uint8_t *data,
+    size_t data_len,
     size_t start_idx) {
     if (start_idx >= node_count) {
         PyErr_SetString(PyExc_IndexError, "node index out of range");
         return NULL;
     }
 
-    size_t cap = 64;
+    Frame stack_inline[RATJSON_INLINE_STACK_CAP];
+    Frame *stack = stack_inline;
+    size_t cap = RATJSON_INLINE_STACK_CAP;
     size_t depth = 0;
-    Frame *stack = (Frame *)malloc(cap * sizeof(Frame));
-    if (stack == NULL) {
-        return PyErr_NoMemory();
-    }
-
     size_t idx = start_idx;
     PyObject *result = NULL;
 
     for (;;) {
+        if (idx >= node_count) {
+            PyErr_SetString(PyExc_ValueError, "ratjson truncated tape");
+            goto fail;
+        }
         const RatJsonNode *node = &nodes[idx];
         PyObject *val = NULL;
 
@@ -191,8 +293,20 @@ static PyObject *build_subtree(
         case RATJSON_TAG_OBJECT_START:
         case RATJSON_TAG_ARRAY_START: {
             if (depth == cap) {
+                if (cap > SIZE_MAX / 2 / sizeof(Frame)) {
+                    PyErr_NoMemory();
+                    goto fail;
+                }
                 size_t new_cap = cap * 2;
-                Frame *grown = (Frame *)realloc(stack, new_cap * sizeof(Frame));
+                Frame *grown;
+                if (stack == stack_inline) {
+                    grown = (Frame *)malloc(new_cap * sizeof(Frame));
+                    if (grown != NULL) {
+                        memcpy(grown, stack_inline, depth * sizeof(Frame));
+                    }
+                } else {
+                    grown = (Frame *)realloc(stack, new_cap * sizeof(Frame));
+                }
                 if (grown == NULL) {
                     PyErr_NoMemory();
                     goto fail;
@@ -200,13 +314,18 @@ static PyObject *build_subtree(
                 stack = grown;
                 cap = new_cap;
             }
-            PyObject *c = (node->tag == RATJSON_TAG_OBJECT_START)
-                ? PyDict_New()
-                : PyList_New(0);
+            size_t remaining = node_count - idx - 1;
+            int is_obj = (node->tag == RATJSON_TAG_OBJECT_START);
+            Py_ssize_t list_cap = 0;
+            PyObject *c = is_obj
+                ? new_dict_presized(node->count, remaining)
+                : new_list_presized(node->count, remaining, &list_cap);
             if (c == NULL) {
                 goto fail;
             }
-            stack[depth].is_object = (node->tag == RATJSON_TAG_OBJECT_START);
+            stack[depth].is_object = is_obj;
+            stack[depth].list_idx = 0;
+            stack[depth].list_cap = list_cap;
             stack[depth].container = c;
             stack[depth].pending_key = NULL;
             depth++;
@@ -219,38 +338,57 @@ static PyObject *build_subtree(
                 goto fail;
             }
             Py_XDECREF(stack[depth - 1].pending_key);
-            stack[depth - 1].pending_key = decode_string_node(data, node);
+            stack[depth - 1].pending_key = NULL;
+            stack[depth - 1].pending_key = decode_string_node(data, data_len, node);
             if (stack[depth - 1].pending_key == NULL) {
                 goto fail;
             }
             idx++;
             continue;
         case RATJSON_TAG_OBJECT_END:
-        case RATJSON_TAG_ARRAY_END:
-            if (depth == 0) {
-                PyErr_SetString(PyExc_ValueError, "unexpected container end token");
+        case RATJSON_TAG_ARRAY_END: {
+            int want_obj = (node->tag == RATJSON_TAG_OBJECT_END);
+            if (depth == 0 || stack[depth - 1].is_object != want_obj) {
+                PyErr_SetString(PyExc_ValueError, "unexpected or mismatched container end token");
                 goto fail;
             }
             depth--;
-            val = stack[depth].container;
-            Py_XDECREF(stack[depth].pending_key);
-            stack[depth].container = NULL;
-            stack[depth].pending_key = NULL;
+            Frame *closed = &stack[depth];
+            val = closed->container;
+            Py_XDECREF(closed->pending_key);
+            closed->container = NULL;
+            closed->pending_key = NULL;
+            if (!closed->is_object && closed->list_idx < closed->list_cap) {
+                /* Shrink safely if an untrusted tape emitted fewer items than node->count. */
+                PyObject *exact = PyList_New(closed->list_idx);
+                if (exact == NULL) {
+                    Py_DECREF(val);
+                    goto fail;
+                }
+                for (Py_ssize_t k = 0; k < closed->list_idx; k++) {
+                    PyObject *item = PyList_GET_ITEM(val, k);
+                    PyList_SET_ITEM(exact, k, item);
+                    PyList_SET_ITEM(val, k, NULL);
+                }
+                Py_DECREF(val);
+                val = exact;
+            }
             break;
+        }
         case RATJSON_TAG_STRING:
-            val = decode_string_node(data, node);
+            val = decode_string_node(data, data_len, node);
             break;
         case RATJSON_TAG_NUMBER:
-            val = decode_number_node(data, node);
+            val = decode_number_node(data, data_len, node);
             break;
         case RATJSON_TAG_TRUE:
-            val = Py_NewRef(Py_True);
+            val = new_ref_immortal_safe(Py_True);
             break;
         case RATJSON_TAG_FALSE:
-            val = Py_NewRef(Py_False);
+            val = new_ref_immortal_safe(Py_False);
             break;
         case RATJSON_TAG_NULL:
-            val = Py_NewRef(Py_None);
+            val = new_ref_immortal_safe(Py_None);
             break;
         default:
             PyErr_Format(PyExc_ValueError, "unknown tape tag %u", node->tag);
@@ -278,17 +416,22 @@ static PyObject *build_subtree(
             if (rc != 0) {
                 goto fail;
             }
+        } else if (parent->list_idx < parent->list_cap) {
+            PyList_SET_ITEM(parent->container, parent->list_idx++, val);
         } else {
             int rc = PyList_Append(parent->container, val);
             Py_DECREF(val);
             if (rc != 0) {
                 goto fail;
             }
+            parent->list_idx++;
         }
         idx++;
     }
 
-    free(stack);
+    if (stack != stack_inline) {
+        free(stack);
+    }
     return result;
 
 fail:
@@ -297,7 +440,9 @@ fail:
         Py_XDECREF(stack[depth].pending_key);
         Py_XDECREF(stack[depth].container);
     }
-    free(stack);
+    if (stack != stack_inline) {
+        free(stack);
+    }
     return NULL;
 }
 
@@ -310,47 +455,71 @@ static PyObject *py_version(PyObject *self, PyObject *args) {
     return PyLong_FromUnsignedLong(g_api.version());
 }
 
-static PyObject *py_validate(PyObject *self, PyObject *args) {
-    Py_buffer view;
+static PyObject *py_validate(PyObject *self, PyObject *arg) {
     (void)self;
     if (ensure_loaded() != 0) {
         return NULL;
     }
-    if (!PyArg_ParseTuple(args, "y*", &view)) {
+    size_t offset = 0;
+    if (PyBytes_CheckExact(arg)) {
+        Py_ssize_t len = PyBytes_GET_SIZE(arg);
+        const uint8_t *ptr = len > 0 ? (const uint8_t *)PyBytes_AS_STRING(arg) : NULL;
+        uint32_t err = g_api.validate(ptr, (size_t)len, &offset);
+        return PyBool_FromLong(err == RATJSON_ERR_OK);
+    }
+    Py_buffer view;
+    if (PyObject_GetBuffer(arg, &view, PyBUF_SIMPLE) != 0) {
         return NULL;
     }
-    size_t offset = 0;
-    uint32_t err = g_api.validate(
-        view.len ? (const uint8_t *)view.buf : NULL, (size_t)view.len, &offset);
+    const uint8_t *ptr = view.len > 0 ? (const uint8_t *)view.buf : NULL;
+    uint32_t err = g_api.validate(ptr, (size_t)view.len, &offset);
     PyBuffer_Release(&view);
     return PyBool_FromLong(err == RATJSON_ERR_OK);
 }
 
-static PyObject *py_loads(PyObject *self, PyObject *args) {
-    Py_buffer view;
+static PyObject *py_loads(PyObject *self, PyObject *arg) {
     (void)self;
     if (ensure_loaded() != 0) {
         return NULL;
     }
-    if (!PyArg_ParseTuple(args, "y*", &view)) {
-        return NULL;
+    const uint8_t *ptr = NULL;
+    size_t len = 0;
+    Py_buffer view;
+    int has_view = 0;
+
+    if (PyBytes_CheckExact(arg)) {
+        Py_ssize_t slen = PyBytes_GET_SIZE(arg);
+        len = (size_t)slen;
+        ptr = len > 0 ? (const uint8_t *)PyBytes_AS_STRING(arg) : NULL;
+    } else {
+        if (PyObject_GetBuffer(arg, &view, PyBUF_SIMPLE) != 0) {
+            return NULL;
+        }
+        has_view = 1;
+        len = (size_t)view.len;
+        ptr = len > 0 ? (const uint8_t *)view.buf : NULL;
     }
+
     uint32_t err = 0;
     size_t offset = 0;
-    const uint8_t *ptr = view.len ? (const uint8_t *)view.buf : NULL;
-    RatJsonDoc *doc = g_api.parse(ptr, (size_t)view.len, &err, &offset);
+    RatJsonDoc *doc = g_api.parse(ptr, len, &err, &offset);
     if (doc == NULL) {
-        PyBuffer_Release(&view);
+        if (has_view) {
+            PyBuffer_Release(&view);
+        }
         PyErr_Format(PyExc_ValueError, "ratjson error %u at byte offset %zu", err, offset);
         return NULL;
     }
     PyObject *out = build_subtree(
         g_api.doc_nodes_ptr(doc),
         g_api.doc_node_count(doc),
-        (const uint8_t *)view.buf,
+        ptr,
+        len,
         0);
     g_api.doc_free(doc);
-    PyBuffer_Release(&view);
+    if (has_view) {
+        PyBuffer_Release(&view);
+    }
     return out;
 }
 
@@ -367,8 +536,9 @@ static PyObject *py_get(PyObject *self, PyObject *args) {
     }
     uint32_t err = 0;
     size_t offset = 0;
-    const uint8_t *ptr = view.len ? (const uint8_t *)view.buf : NULL;
-    RatJsonDoc *doc = g_api.parse(ptr, (size_t)view.len, &err, &offset);
+    size_t len = (size_t)view.len;
+    const uint8_t *ptr = len > 0 ? (const uint8_t *)view.buf : NULL;
+    RatJsonDoc *doc = g_api.parse(ptr, len, &err, &offset);
     if (doc == NULL) {
         PyBuffer_Release(&view);
         PyErr_Format(PyExc_ValueError, "ratjson error %u at byte offset %zu", err, offset);
@@ -378,8 +548,8 @@ static PyObject *py_get(PyObject *self, PyObject *args) {
     err = g_api.query_pointer(
         doc,
         ptr,
-        (size_t)view.len,
-        pointer_len ? (const uint8_t *)pointer : NULL,
+        len,
+        pointer_len > 0 ? (const uint8_t *)pointer : NULL,
         (size_t)pointer_len,
         &idx);
     if (err != RATJSON_ERR_OK) {
@@ -391,7 +561,8 @@ static PyObject *py_get(PyObject *self, PyObject *args) {
     PyObject *out = build_subtree(
         g_api.doc_nodes_ptr(doc),
         g_api.doc_node_count(doc),
-        (const uint8_t *)view.buf,
+        ptr,
+        len,
         idx);
     g_api.doc_free(doc);
     PyBuffer_Release(&view);
@@ -410,15 +581,16 @@ static PyObject *py_fmt(PyObject *self, PyObject *args) {
     }
     uint32_t err = 0;
     size_t offset = 0;
-    const uint8_t *ptr = view.len ? (const uint8_t *)view.buf : NULL;
-    RatJsonDoc *doc = g_api.parse(ptr, (size_t)view.len, &err, &offset);
+    size_t len = (size_t)view.len;
+    const uint8_t *ptr = len > 0 ? (const uint8_t *)view.buf : NULL;
+    RatJsonDoc *doc = g_api.parse(ptr, len, &err, &offset);
     if (doc == NULL) {
         PyBuffer_Release(&view);
         PyErr_Format(PyExc_ValueError, "ratjson error %u at byte offset %zu", err, offset);
         return NULL;
     }
     RatJsonBuf *buf = NULL;
-    err = g_api.format(doc, ptr, (size_t)view.len, 0, (uint32_t)indent, &buf);
+    err = g_api.format(doc, ptr, len, 0, (uint32_t)indent, &buf);
     g_api.doc_free(doc);
     PyBuffer_Release(&view);
     if (err != RATJSON_ERR_OK || buf == NULL) {
@@ -428,16 +600,18 @@ static PyObject *py_fmt(PyObject *self, PyObject *args) {
         PyErr_Format(PyExc_ValueError, "ratjson format error %u", err);
         return NULL;
     }
+    size_t out_len = g_api.buf_len(buf);
+    const uint8_t *out_ptr = g_api.buf_ptr(buf);
     PyObject *out = PyBytes_FromStringAndSize(
-        (const char *)g_api.buf_ptr(buf), (Py_ssize_t)g_api.buf_len(buf));
+        out_len ? (const char *)out_ptr : "", (Py_ssize_t)out_len);
     g_api.buf_free(buf);
     return out;
 }
 
 static PyMethodDef RatJsonMethods[] = {
     {"version", py_version, METH_NOARGS, "Return libratjson ABI version."},
-    {"validate", py_validate, METH_VARARGS, "Validate a UTF-8 JSON bytes-like object."},
-    {"loads", py_loads, METH_VARARGS, "Parse JSON bytes directly into Python objects."},
+    {"validate", py_validate, METH_O, "Validate a UTF-8 JSON bytes-like object."},
+    {"loads", py_loads, METH_O, "Parse JSON bytes directly into Python objects."},
     {"get", py_get, METH_VARARGS, "Query an RFC 6901 JSON Pointer and materialize only that subtree."},
     {"fmt", py_fmt, METH_VARARGS, "Reformat JSON bytes with optional indent."},
     {NULL, NULL, 0, NULL},
@@ -446,11 +620,23 @@ static PyMethodDef RatJsonMethods[] = {
 static struct PyModuleDef ratjson_c_module = {
     PyModuleDef_HEAD_INIT,
     "_ratjson_c",
-    "Optional CPython C-API binding template for libratjson.so.",
+    "Optional CPython C-API extension for libratjson.so (v0.3.0).",
     -1,
     RatJsonMethods,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
 };
 
 PyMODINIT_FUNC PyInit__ratjson_c(void) {
-    return PyModule_Create(&ratjson_c_module);
+    PyObject *m = PyModule_Create(&ratjson_c_module);
+    if (m == NULL) {
+        return NULL;
+    }
+    if (PyModule_AddStringConstant(m, "__version__", RATJSON_C_EXT_VERSION) != 0) {
+        Py_DECREF(m);
+        return NULL;
+    }
+    return m;
 }
