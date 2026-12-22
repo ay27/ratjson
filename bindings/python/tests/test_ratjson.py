@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import unittest
+from unittest import mock
 
 import ratjson
 
@@ -413,6 +414,57 @@ class TestRatJson(unittest.TestCase):
         with self.assertRaises(ratjson.RatJsonError) as nodes_ctx:
             ratjson.jsonpath(b"[1,2,3]", "$", max_nodes=3)
         self.assertEqual(nodes_ctx.exception.code, ratjson.ERR_NODE_LIMIT)
+
+    def test_loads_input_types_and_errors(self) -> None:
+        self.assertEqual(ratjson.loads(b'{"k": [1, -0, 2.5, "ok"]}'), {"k": [1, 0, 2.5, "ok"]})
+        self.assertEqual(ratjson.loads(bytearray(b'{"b": "\\uD83D\\uDE00"}')), {"b": "\U0001f600"})
+        self.assertEqual(ratjson.loads('{"cn": "你好"}'), {"cn": "你好"})
+        with self.assertRaises(TypeError):
+            ratjson.loads(123)  # type: ignore[arg-type]
+        with self.assertRaises(ratjson.RatJsonError) as eof_ctx:
+            ratjson.loads(b"")
+        self.assertEqual(eof_ctx.exception.code, ratjson.ERR_UNEXPECTED_EOF)
+        with self.assertRaises(ratjson.RatJsonError) as bad_ctx:
+            ratjson.loads(b"{bad")
+        self.assertEqual(bad_ctx.exception.code, ratjson.ERR_UNEXPECTED_BYTE)
+        self.assertEqual(bad_ctx.exception.offset, 1)
+
+    def test_loads_deep_nesting_500_arrays(self) -> None:
+        depth = 500
+        raw = (b"[" * depth) + b"7" + (b"]" * depth)
+        val = ratjson.loads(raw)
+        cur = val
+        for _ in range(depth):
+            self.assertIsInstance(cur, list)
+            self.assertEqual(len(cur), 1)
+            cur = cur[0]
+        self.assertEqual(cur, 7)
+
+    def test_c_ext_toggle_and_load_library_guard(self) -> None:
+        self.assertIsInstance(ratjson.has_c_ext(), bool)
+        for disabled_val in ("1", "true", "yes", "TRUE"):
+            with mock.patch.dict(os.environ, {"RATJSON_NO_C_EXT": disabled_val}):
+                self.assertFalse(ratjson.has_c_ext())
+                self.assertEqual(ratjson.loads(b'{"mode": "ctypes"}'), {"mode": "ctypes"})
+                with self.assertRaises(ratjson.RatJsonError) as ctx:
+                    ratjson.loads(b"{bad")
+                self.assertEqual(ctx.exception.code, ratjson.ERR_UNEXPECTED_BYTE)
+
+        if not ratjson.has_c_ext():
+            return
+
+        # Warm the extension through the normal loads() path.
+        self.assertEqual(ratjson.loads(b"[1, 2, 3]"), [1, 2, 3])
+        cext = ratjson._get_c_ext()
+        loaded_path = ratjson._locate_library(None)
+        # Re-loading the same path is a safe no-op.
+        cext.load_library(loaded_path)
+        # Re-loading a different path must fail safely (libratjson.so is NODELETE).
+        with self.assertRaises(RuntimeError):
+            cext.load_library("/nonexistent/other_libratjson.so")
+        # Explicit lib_path falls back cleanly to ctypes.
+        if os.path.isfile(loaded_path):
+            self.assertEqual(ratjson.loads(b'{"fb": 1}', lib_path=loaded_path), {"fb": 1})
 
 
 if __name__ == "__main__":

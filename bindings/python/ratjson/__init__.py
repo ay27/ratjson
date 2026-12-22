@@ -1,10 +1,11 @@
-"""Pure-stdlib ctypes bindings for libratjson.so (zero third-party deps)."""
+"""Zero-dependency Python bindings for libratjson.so (ctypes with optional _ratjson_c acceleration)."""
 
 from __future__ import annotations
 
 import ctypes
 import json
 import os
+import re
 import struct
 import sys
 from collections.abc import Iterator, Sequence
@@ -60,6 +61,7 @@ __all__ = [
     "jsonpath",
     "parse_i64",
     "parse_f64",
+    "has_c_ext",
 ]
 
 VERSION = 0x000400
@@ -161,38 +163,83 @@ _IS_FAST_NODE_ABI = (
 )
 
 _LIB_CACHE: dict[str, ctypes.CDLL] = {}
+_C_EXT_UNSET = object()
+_C_EXT_MOD: Any = _C_EXT_UNSET
+_C_EXT_LOADED_PATH: str | None = None
+_DEFAULT_LIB_PATH: str | None = None
+_C_EXT_ERR_RE = re.compile(r"^ratjson error (\d+) at byte offset (\d+)$")
+
+
+def _c_ext_disabled() -> bool:
+    return os.environ.get("RATJSON_NO_C_EXT", "").strip().lower() in ("1", "true", "yes")
+
+
+def _get_c_ext() -> Any:
+    global _C_EXT_MOD
+    if _c_ext_disabled():
+        return None
+    if _C_EXT_MOD is _C_EXT_UNSET:
+        mod: Any = None
+        try:
+            from . import _ratjson_c as mod  # type: ignore[attr-defined]
+        except ImportError:
+            try:
+                import _ratjson_c as mod  # type: ignore[import-not-found]
+            except ImportError:
+                mod = None
+        if mod is not None and (not hasattr(mod, "load_library") or not hasattr(mod, "loads")):
+            mod = None
+        _C_EXT_MOD = mod
+    return _C_EXT_MOD
+
+
+def has_c_ext() -> bool:
+    """Return True when the optional _ratjson_c extension is available and enabled."""
+    return _get_c_ext() is not None
+
+
+def _ensure_c_ext_loaded(cext: Any, resolved: str) -> bool:
+    global _C_EXT_LOADED_PATH
+    if _C_EXT_LOADED_PATH is not None:
+        return _C_EXT_LOADED_PATH == resolved
+    cext.load_library(resolved)
+    _C_EXT_LOADED_PATH = resolved
+    return True
 
 
 def _locate_library(lib_path: str | os.PathLike[str] | None = None) -> str:
+    global _DEFAULT_LIB_PATH
     if lib_path is not None:
         candidate = Path(lib_path)
         if not candidate.is_file():
             raise FileNotFoundError(f"libratjson shared library not found at {candidate}")
         return str(candidate.resolve())
 
-    searched: list[str] = []
     env_path = os.environ.get("RATJSON_LIB")
     if env_path:
         candidate = Path(env_path)
-        searched.append(str(candidate))
         if candidate.is_file():
             return str(candidate.resolve())
 
     pkg_dir = Path(__file__).resolve().parent
     pkg_candidate = pkg_dir / "libratjson.so"
-    searched.append(str(pkg_candidate))
     if pkg_candidate.is_file():
-        return str(pkg_candidate.resolve())
+        resolved = str(pkg_candidate.resolve())
+        if not env_path:
+            _DEFAULT_LIB_PATH = resolved
+        return resolved
 
-    repo_candidate = pkg_dir.parents[2] / "bazel-bin" / "crates" / "json_ffi" / "libratjson.so"
-    searched.append(str(repo_candidate))
-    if repo_candidate.is_file():
-        return str(repo_candidate.resolve())
+    if len(pkg_dir.parents) >= 3:
+        repo_candidate = pkg_dir.parents[2] / "bazel-bin" / "crates" / "json_ffi" / "libratjson.so"
+        if repo_candidate.is_file():
+            resolved = str(repo_candidate.resolve())
+            if not env_path:
+                _DEFAULT_LIB_PATH = resolved
+            return resolved
 
-    raise FileNotFoundError(
-        "Could not locate libratjson.so; searched: " + ", ".join(searched)
-        + ". Set RATJSON_LIB or pass lib_path explicitly."
-    )
+    if not env_path:
+        _DEFAULT_LIB_PATH = "libratjson.so"
+    return "libratjson.so"
 
 
 def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
@@ -864,6 +911,31 @@ def loads(
     reject_duplicate_keys: bool = False,
 ) -> Any:
     """Parse UTF-8 JSON and materialize the entire document into Python objects."""
+    if (
+        lib_path is None
+        and max_depth == 0
+        and max_nodes == 0
+        and not reject_duplicate_keys
+    ):
+        cext = _get_c_ext()
+        if cext is not None:
+            raw = _to_bytes(data)
+            if (
+                not os.environ.get("RATJSON_LIB")
+                and _C_EXT_LOADED_PATH is not None
+                and _C_EXT_LOADED_PATH == _DEFAULT_LIB_PATH
+            ):
+                resolved = _C_EXT_LOADED_PATH
+            else:
+                resolved = _locate_library(None)
+            if _ensure_c_ext_loaded(cext, resolved):
+                try:
+                    return cext.loads(raw)
+                except ValueError as exc:
+                    match = _C_EXT_ERR_RE.match(str(exc))
+                    if match is not None:
+                        raise RatJsonError(int(match.group(1)), int(match.group(2))) from None
+                    raise
     with parse(
         data,
         lib_path=lib_path,

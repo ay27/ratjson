@@ -1,5 +1,5 @@
 /*
- * Optional CPython C-API extension for ratjson (v0.3.0 / RATJSON_VERSION 0x000300).
+ * Optional CPython C-API extension for ratjson (v0.4.0 / RATJSON_VERSION 0x000400).
  *
  * Loads libratjson.so dynamically via dlopen/dlsym and builds PyObject trees
  * directly from the flat RatJsonNode tape using an explicit stack (inline for
@@ -19,11 +19,11 @@
 
 #include "ratjson.h"
 
-#define RATJSON_C_EXT_VERSION "0.3.0"
+#define RATJSON_C_EXT_VERSION "0.4.0"
 #define RATJSON_INLINE_STACK_CAP 64
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(RATJSON_VERSION == 0x000300u, "ratjson.h must expose RATJSON_VERSION 0x000300");
+_Static_assert(RATJSON_VERSION == 0x000400u, "ratjson.h must expose RATJSON_VERSION 0x000400");
 #endif
 
 typedef uint32_t (*fn_version_t)(void);
@@ -59,6 +59,7 @@ typedef struct {
 
 static RatJsonApi g_api;
 static int g_loaded = 0;
+static char *g_loaded_path = NULL;
 
 static void *load_sym(void *handle, const char *name) {
     dlerror();
@@ -71,16 +72,41 @@ static void *load_sym(void *handle, const char *name) {
     return sym;
 }
 
-static int ensure_loaded(void) {
+static int paths_equivalent(const char *a, const char *b) {
+    if (strcmp(a, b) == 0) {
+        return 1;
+    }
+    char *ra = realpath(a, NULL);
+    char *rb = realpath(b, NULL);
+    int same = (ra != NULL && rb != NULL && strcmp(ra, rb) == 0);
+    free(ra);
+    free(rb);
+    return same;
+}
+
+static int load_library_from_path(const char *path) {
     if (g_loaded) {
-        return 0;
+        if (g_loaded_path != NULL && paths_equivalent(g_loaded_path, path)) {
+            return 0;
+        }
+        PyErr_Format(
+            PyExc_RuntimeError,
+            "libratjson already loaded from %s; cannot load %s",
+            g_loaded_path ? g_loaded_path : "<unknown>",
+            path);
+        return -1;
     }
-    const char *path = getenv("RATJSON_LIB");
-    if (path == NULL || path[0] == '\0') {
-        path = "libratjson.so";
+    size_t path_len = strlen(path);
+    char *path_copy = (char *)malloc(path_len + 1);
+    if (path_copy == NULL) {
+        PyErr_NoMemory();
+        return -1;
     }
+    memcpy(path_copy, path, path_len + 1);
+
     void *h = dlopen(path, RTLD_NOW);
     if (h == NULL) {
+        free(path_copy);
         PyErr_Format(PyExc_OSError, "dlopen(%s) failed: %s", path, dlerror());
         return -1;
     }
@@ -91,6 +117,7 @@ static int ensure_loaded(void) {
     do {                                                     \
         void *s_ = load_sym(h, name);                        \
         if (s_ == NULL) {                                    \
+            free(path_copy);                                 \
             dlclose(h);                                      \
             memset(&g_api, 0, sizeof(g_api));                \
             return -1;                                       \
@@ -112,8 +139,20 @@ static int ensure_loaded(void) {
     LOAD(buf_free, "ratjson_buf_free", fn_buf_free_t);
 #undef LOAD
 
+    g_loaded_path = path_copy;
     g_loaded = 1;
     return 0;
+}
+
+static int ensure_loaded(void) {
+    if (g_loaded) {
+        return 0;
+    }
+    const char *path = getenv("RATJSON_LIB");
+    if (path == NULL || path[0] == '\0') {
+        path = "libratjson.so";
+    }
+    return load_library_from_path(path);
 }
 
 typedef struct {
@@ -446,6 +485,36 @@ fail:
     return NULL;
 }
 
+static PyObject *py_load_library(PyObject *self, PyObject *arg) {
+    (void)self;
+    PyObject *path_bytes = NULL;
+    if (!PyUnicode_FSConverter(arg, &path_bytes)) {
+        return NULL;
+    }
+    char *cpath = NULL;
+    Py_ssize_t clen = 0;
+    if (PyBytes_AsStringAndSize(path_bytes, &cpath, &clen) != 0) {
+        Py_DECREF(path_bytes);
+        return NULL;
+    }
+    if (clen == 0) {
+        Py_DECREF(path_bytes);
+        PyErr_SetString(PyExc_ValueError, "library path must not be empty");
+        return NULL;
+    }
+    if (memchr(cpath, '\0', (size_t)clen) != NULL) {
+        Py_DECREF(path_bytes);
+        PyErr_SetString(PyExc_ValueError, "library path must not contain null bytes");
+        return NULL;
+    }
+    int rc = load_library_from_path(cpath);
+    Py_DECREF(path_bytes);
+    if (rc != 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_version(PyObject *self, PyObject *args) {
     (void)self;
     (void)args;
@@ -609,6 +678,7 @@ static PyObject *py_fmt(PyObject *self, PyObject *args) {
 }
 
 static PyMethodDef RatJsonMethods[] = {
+    {"load_library", py_load_library, METH_O, "Explicitly load libratjson.so from the given path."},
     {"version", py_version, METH_NOARGS, "Return libratjson ABI version."},
     {"validate", py_validate, METH_O, "Validate a UTF-8 JSON bytes-like object."},
     {"loads", py_loads, METH_O, "Parse JSON bytes directly into Python objects."},
@@ -620,7 +690,7 @@ static PyMethodDef RatJsonMethods[] = {
 static struct PyModuleDef ratjson_c_module = {
     PyModuleDef_HEAD_INIT,
     "_ratjson_c",
-    "Optional CPython C-API extension for libratjson.so (v0.3.0).",
+    "Optional CPython C-API extension for libratjson.so (v0.4.0).",
     -1,
     RatJsonMethods,
     NULL,

@@ -16,7 +16,7 @@ ext = Extension(
 
 setup(
     name="ratjson-c-ext",
-    version="0.3.0",
-    description="Optional CPython C-API extension for libratjson.so (RATJSON_VERSION 0x000300)",
+    version="0.4.0",
+    description="Optional CPython C-API extension for libratjson.so (RATJSON_VERSION 0x000400)",
     ext_modules=[ext],
 )
