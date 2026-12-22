@@ -1,0 +1,224 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag containing prebuilt x86_64-linux assets"
+        required: false
+        default: "v0.4.0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || 'v0.4.0' }}
+  REPO: ${{ github.repository }}
+
+# Covers ratjson_query_jsonpath (20th C-ABI export) once the v0.4.0 release is published.
+jobs:
+  c:
+    name: C ABI & CLI smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download and verify release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${RELEASE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid release_tag: ${RELEASE_TAG}"
+            exit 1
+          fi
+          base_url="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
+          mkdir -p /tmp/ratjson
+          cd /tmp/ratjson
+          for f in libratjson-linux-x86_64.so ratjson-linux-x86_64 SHA256SUMS.txt; do
+            curl -fsSL --retry 3 -o "${f}" "${base_url}/${f}" || {
+              echo "::error::Failed to download ${f} from ${base_url} (ensure release ${RELEASE_TAG} exists)"
+              exit 1
+            }
+          done
+          : > SHA256SUMS.filtered
+          for f in libratjson-linux-x86_64.so ratjson-linux-x86_64; do
+            f_re="${f//./\\.}"
+            matches="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\\*?(\\.\\/)?${f_re}$" SHA256SUMS.txt || true)"
+            count="$(printf '%s\n' "${matches}" | grep -c . || true)"
+            if [[ "${count}" -ne 1 ]]; then
+              echo "::error::Expected exactly 1 checksum entry for ${f} in ${RELEASE_TAG}/SHA256SUMS.txt (found ${count})"
+              exit 1
+            fi
+            printf '%s\n' "${matches}" >> SHA256SUMS.filtered
+          done
+          sha256sum -c SHA256SUMS.filtered
+          chmod +x ratjson-linux-x86_64
+          echo "RATJSON_LIB=/tmp/ratjson/libratjson-linux-x86_64.so" >> "${GITHUB_ENV}"
+
+      - name: CLI smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/ratjson/ratjson-linux-x86_64 --version
+          printf '%s' '{"ok":true,"nums":[1,2,3]}' | /tmp/ratjson/ratjson-linux-x86_64 validate -
+          if printf '%s' '{"bad":}' | /tmp/ratjson/ratjson-linux-x86_64 validate -; then
+            echo "::error::Expected invalid JSON to fail validation"
+            exit 1
+          fi
+
+      - name: Build and run C ABI smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ibindings/c bindings/c/smoke_test.c -ldl -o /tmp/smoke_test
+          /tmp/smoke_test "${RATJSON_LIB}"
+
+  python:
+    name: Python bindings (ctypes & _ratjson_c)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download and verify libratjson.so
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${RELEASE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid release_tag: ${RELEASE_TAG}"
+            exit 1
+          fi
+          base_url="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
+          mkdir -p /tmp/ratjson
+          cd /tmp/ratjson
+          for f in libratjson-linux-x86_64.so SHA256SUMS.txt; do
+            curl -fsSL --retry 3 -o "${f}" "${base_url}/${f}" || {
+              echo "::error::Failed to download ${f} from ${base_url} (ensure release ${RELEASE_TAG} exists)"
+              exit 1
+            }
+          done
+          matches="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\\*?(\\.\\/)?libratjson-linux-x86_64\\.so$" SHA256SUMS.txt || true)"
+          count="$(printf '%s\n' "${matches}" | grep -c . || true)"
+          if [[ "${count}" -ne 1 ]]; then
+            echo "::error::Expected exactly 1 checksum entry for libratjson-linux-x86_64.so in ${RELEASE_TAG}/SHA256SUMS.txt (found ${count})"
+            exit 1
+          fi
+          printf '%s\n' "${matches}" > SHA256SUMS.filtered
+          sha256sum -c SHA256SUMS.filtered
+          echo "RATJSON_LIB=/tmp/ratjson/libratjson-linux-x86_64.so" >> "${GITHUB_ENV}"
+
+      - name: Syntax check and pure ctypes unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile bindings/python/ratjson/__init__.py
+          PYTHONPATH=bindings/python RATJSON_NO_C_EXT=1 python3 -m unittest discover -s bindings/python/tests -v
+
+      - name: Build _ratjson_c and verify smoke + RATJSON_NO_C_EXT=1 parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade setuptools
+          mkdir -p /tmp/cext_build /tmp/cext_tmp
+          python3 bindings/python/c_ext/setup.py build_ext --build-lib /tmp/cext_build --build-temp /tmp/cext_tmp
+          PYTHONPATH=bindings/python:/tmp/cext_build python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          import _ratjson_c
+          import ratjson
+
+          sample = b'{"ok":true,"nums":[1,-2,3.5],"emoji":"\\uD83D\\uDE00","nested":{"a":null,"b":false}}'
+          bad = b'{"x":}'
+
+          assert _ratjson_c.validate(sample) is True
+          assert _ratjson_c.validate(bad) is False
+          assert _ratjson_c.loads(sample) == json.loads(sample)
+          assert _ratjson_c.version() == ratjson.VERSION
+
+          out = subprocess.check_output(
+              [
+                  sys.executable,
+                  "-c",
+                  (
+                      "import json, ratjson; "
+                      f"s = {sample!r}; b = {bad!r}; "
+                      "print(json.dumps({'ok': ratjson.validate(s), 'bad': ratjson.validate(b), 'val': ratjson.loads(s)}))"
+                  ),
+              ],
+              env={**os.environ, "RATJSON_NO_C_EXT": "1"},
+          )
+          ct = json.loads(out)
+          assert ct["ok"] == _ratjson_c.validate(sample)
+          assert ct["bad"] == _ratjson_c.validate(bad)
+          assert ct["val"] == _ratjson_c.loads(sample)
+          print("_ratjson_c smoke and RATJSON_NO_C_EXT=1 parity passed:", _ratjson_c.__version__)
+          PY
+
+  rust:
+    name: Rust bindings (default & serde)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download and verify libratjson.so
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${RELEASE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid release_tag: ${RELEASE_TAG}"
+            exit 1
+          fi
+          base_url="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
+          mkdir -p /tmp/ratjson
+          cd /tmp/ratjson
+          for f in libratjson-linux-x86_64.so SHA256SUMS.txt; do
+            curl -fsSL --retry 3 -o "${f}" "${base_url}/${f}" || {
+              echo "::error::Failed to download ${f} from ${base_url} (ensure release ${RELEASE_TAG} exists)"
+              exit 1
+            }
+          done
+          matches="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\\*?(\\.\\/)?libratjson-linux-x86_64\\.so$" SHA256SUMS.txt || true)"
+          count="$(printf '%s\n' "${matches}" | grep -c . || true)"
+          if [[ "${count}" -ne 1 ]]; then
+            echo "::error::Expected exactly 1 checksum entry for libratjson-linux-x86_64.so in ${RELEASE_TAG}/SHA256SUMS.txt (found ${count})"
+            exit 1
+          fi
+          printf '%s\n' "${matches}" > SHA256SUMS.filtered
+          sha256sum -c SHA256SUMS.filtered
+          echo "RATJSON_LIB=/tmp/ratjson/libratjson-linux-x86_64.so" >> "${GITHUB_ENV}"
+
+      - name: Test zero-dependency default features
+        shell: bash
+        run: cargo test --manifest-path bindings/rust/Cargo.toml
+
+      - name: Test all features (serde)
+        shell: bash
+        run: cargo test --manifest-path bindings/rust/Cargo.toml --all-features
+
+      - name: Verify crate package listing
+        shell: bash
+        run: cargo package --manifest-path bindings/rust/Cargo.toml --list --allow-dirty

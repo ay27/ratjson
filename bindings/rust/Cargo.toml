@@ -3,9 +3,24 @@ name = "ratjson"
 version = "0.4.0"
 edition = "2024"
 license = "MIT"
-description = "Safe zero-dependency Rust bindings for libratjson.so"
+description = "Safe zero-dependency Rust bindings for libratjson.so with optional Serde deserializer"
+readme = "README.md"
+repository = "https://github.com/ay27/ratjson"
+homepage = "https://github.com/ay27/ratjson"
+keywords = ["json", "parser", "rattle", "formal-verification", "serde"]
+categories = ["parser-implementations", "encoding"]
+exclude = ["BUILD.bazel"]
+
+[features]
+default = []
+serde = ["dep:serde"]
 
 [dependencies]
+serde = { version = "1", optional = true }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [[example]]
 name = "bench"

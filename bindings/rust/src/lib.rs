@@ -1,7 +1,15 @@
 //! Safe, zero-dependency Rust bindings for `libratjson.so`.
 //!
 //! Loads the shared library dynamically via `dlopen`/`dlsym`/`dlclose` using
-//! only the Rust standard library and `libdl`.
+//! only the Rust standard library and `libdl`. Enable the optional `serde`
+//! feature for zero-copy `serde::Deserializer` support (`Library::from_slice`,
+//! `Library::from_slice_with_options`, `Document::deserialize_node`).
+
+#[cfg(feature = "serde")]
+mod serde_de;
+
+#[cfg(feature = "serde")]
+pub use serde_de::SerdeError;
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
@@ -569,28 +577,68 @@ impl Library {
 
     /// Parse a JSON integer token into a signed 64-bit integer.
     pub fn parse_i64(&self, raw: &[u8]) -> Result<i64, RatJsonError> {
-        let (ptr, len) = ptr_len(raw);
-        let mut out_val: i64 = 0;
-        // SAFETY: `ptr`/`len` match `raw`, and `out_val` is a valid writable local.
-        let code = unsafe { (self.inner.parse_i64)(ptr, len, &mut out_val) };
-        if code == ERR_OK {
-            Ok(out_val)
-        } else {
-            Err(RatJsonError::from_code(code, 0))
-        }
+        parse_i64_with(&self.inner, raw)
     }
 
     /// Parse a JSON number token into an IEEE 754 `f64`.
     pub fn parse_f64(&self, raw: &[u8]) -> Result<f64, RatJsonError> {
-        let (ptr, len) = ptr_len(raw);
-        let mut out_val: f64 = 0.0;
-        // SAFETY: `ptr`/`len` match `raw`, and `out_val` is a valid writable local.
-        let code = unsafe { (self.inner.parse_f64)(ptr, len, &mut out_val) };
-        if code == ERR_OK {
-            Ok(out_val)
-        } else {
-            Err(RatJsonError::from_code(code, 0))
-        }
+        parse_f64_with(&self.inner, raw)
+    }
+
+    /// Parse UTF-8 RFC 8259 JSON and deserialize the root value via Serde.
+    ///
+    /// Unescaped string values and object keys are borrowed zero-copy from `data`
+    /// (`&'de str`); escaped strings are decoded via `ratjson_unescape`.
+    #[cfg(feature = "serde")]
+    pub fn from_slice<'de, T>(&self, data: &'de [u8]) -> Result<T, SerdeError>
+    where
+        T: serde::Deserialize<'de>,
+    {
+        let doc = self.parse(data).map_err(SerdeError::from)?;
+        doc.deserialize_node(0)
+    }
+
+    /// Parse UTF-8 RFC 8259 JSON with explicit options and deserialize via Serde.
+    ///
+    /// Use `ParseOptions { reject_duplicate_keys: true, .. }` to enforce strict
+    /// unique object keys (including escaped equivalents such as `"a"` vs `"\u0061"`).
+    #[cfg(feature = "serde")]
+    pub fn from_slice_with_options<'de, T>(
+        &self,
+        data: &'de [u8],
+        opts: ParseOptions,
+    ) -> Result<T, SerdeError>
+    where
+        T: serde::Deserialize<'de>,
+    {
+        let doc = self
+            .parse_with_options(data, opts)
+            .map_err(SerdeError::from)?;
+        doc.deserialize_node(0)
+    }
+}
+
+fn parse_i64_with(lib: &Arc<LibInner>, raw: &[u8]) -> Result<i64, RatJsonError> {
+    let (ptr, len) = ptr_len(raw);
+    let mut out_val: i64 = 0;
+    // SAFETY: `ptr`/`len` match `raw`, and `out_val` is a valid writable local.
+    let code = unsafe { (lib.parse_i64)(ptr, len, &mut out_val) };
+    if code == ERR_OK {
+        Ok(out_val)
+    } else {
+        Err(RatJsonError::from_code(code, 0))
+    }
+}
+
+fn parse_f64_with(lib: &Arc<LibInner>, raw: &[u8]) -> Result<f64, RatJsonError> {
+    let (ptr, len) = ptr_len(raw);
+    let mut out_val: f64 = 0.0;
+    // SAFETY: `ptr`/`len` match `raw`, and `out_val` is a valid writable local.
+    let code = unsafe { (lib.parse_f64)(ptr, len, &mut out_val) };
+    if code == ERR_OK {
+        Ok(out_val)
+    } else {
+        Err(RatJsonError::from_code(code, 0))
     }
 }
 
@@ -835,6 +883,34 @@ impl<'a> Document<'a> {
         }
         OwnedBuf::from_raw(Arc::clone(&self.lib), out_buf)
     }
+
+    /// Deserialize the JSON subtree rooted at `node_idx` via Serde.
+    ///
+    /// Unescaped strings and object keys borrow directly from the underlying
+    /// input slice `'a` (`visit_borrowed_str`); escaped strings are unescaped
+    /// via `ratjson_unescape`.
+    #[cfg(feature = "serde")]
+    pub fn deserialize_node<T>(&self, node_idx: usize) -> Result<T, SerdeError>
+    where
+        T: serde::Deserialize<'a>,
+    {
+        serde_de::deserialize_node(self, node_idx)
+    }
+
+    #[cfg(feature = "serde")]
+    pub(crate) fn unescape_raw(&self, raw: &[u8]) -> Result<OwnedBuf, RatJsonError> {
+        unescape_with(&self.lib, raw)
+    }
+
+    #[cfg(feature = "serde")]
+    pub(crate) fn parse_i64_raw(&self, raw: &[u8]) -> Result<i64, RatJsonError> {
+        parse_i64_with(&self.lib, raw)
+    }
+
+    #[cfg(feature = "serde")]
+    pub(crate) fn parse_f64_raw(&self, raw: &[u8]) -> Result<f64, RatJsonError> {
+        parse_f64_with(&self.lib, raw)
+    }
 }
 
 /// Borrowed reference to a single node inside a `Document`.
@@ -913,6 +989,15 @@ impl<'doc, 'data> NodeRef<'doc, 'data> {
     /// Format the subtree rooted at this node (`indent == 0` for compact JSON).
     pub fn format(&self, indent: u32) -> Result<OwnedBuf, RatJsonError> {
         self.doc.format(self.idx, indent)
+    }
+
+    /// Deserialize the JSON subtree rooted at this node via Serde.
+    #[cfg(feature = "serde")]
+    pub fn deserialize<T>(&self) -> Result<T, SerdeError>
+    where
+        T: serde::Deserialize<'data>,
+    {
+        self.doc.deserialize_node(self.idx)
     }
 
     /// Iterate over direct child nodes of an array or object.
