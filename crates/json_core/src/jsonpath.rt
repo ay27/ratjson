@@ -1,0 +1,1216 @@
+//! Iterative, zero-recursion, AnTT-proved JSONPath subset evaluator over a parsed `Tape`.
+//!
+//! Supported JSONPath subset (strict, deterministic document order, bounded by `DEFAULT_MAX_NODES`):
+//! - Root `$` (bare `$` returns `[0]` if tape is non-empty, `[]` if empty).
+//! - Unquoted child key `.name` (ASCII letters/digits/`_`/`-`/`$` or valid UTF-8 `>= 0x80`).
+//! - Child wildcard `.*` and `[*]` (direct array elements or object values in tape order).
+//! - Quoted child key `['...']` and `["..."]` (full JSON escape decoding + `\'` + UTF-16 surrogates).
+//! - Signed array index `[i]` including negative `[-1]` from end (out-of-range yields 0 matches).
+//! - Array slice `[start:end]` with optional signed bounds and step 1 (RFC 9535 / Python clamping).
+//! - Recursive descent `..name`, `..['name']`, `..["name"]`, `..*`, `..[*]`, `..[i]`, `..[start:end]`
+//!   implemented via iterative linear tape scan with O(k log k) sort+dedup fallback so results are
+//!   always deduplicated and in exact document order with zero recursion.
+
+use crate::query::{key_matches, next_sibling_idx};
+use crate::types::{
+    DEFAULT_MAX_NODES, ERR_INVALID_JSONPATH, ERR_NODE_LIMIT, JsonError, TAG_ARRAY_START, TAG_KEY,
+    TAG_OBJECT_START, TAG_STRING, Tape, TapeNode,
+};
+use crate::utf8::{parse_escape, push_utf8_scalar, validate_utf8_multibyte};
+
+const SEG_KEY: u8 = 0;
+const SEG_WILDCARD: u8 = 1;
+const SEG_INDEX: u8 = 2;
+const SEG_SLICE: u8 = 3;
+const SEG_DESC_KEY: u8 = 4;
+const SEG_DESC_WILDCARD: u8 = 5;
+const SEG_DESC_INDEX: u8 = 6;
+const SEG_DESC_SLICE: u8 = 7;
+
+#[derive(Clone, Copy, Drop)]
+struct Segment {
+    kind: u8,
+    from_arena: bool,
+    start_neg: bool,
+    has_start: bool,
+    end_neg: bool,
+    has_end: bool,
+    key_start: usize,
+    key_end: usize,
+    start_mag: usize,
+    end_mag: usize,
+    offset: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct SignedIdx {
+    neg: bool,
+    mag: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct QuotedKeyOut {
+    key_start: usize,
+    key_end: usize,
+    next_pos: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct ParsedSeg {
+    seg: Segment,
+    next_pos: usize,
+}
+
+impl Segment {
+    #[total]
+    fn key(from_arena: bool, key_start: usize, key_end: usize, is_desc: bool, offset: usize) -> Segment {
+        Segment {
+            kind: if is_desc { SEG_DESC_KEY } else { SEG_KEY },
+            from_arena,
+            start_neg: false,
+            has_start: false,
+            end_neg: false,
+            has_end: false,
+            key_start,
+            key_end,
+            start_mag: 0,
+            end_mag: 0,
+            offset,
+        }
+    }
+
+    #[total]
+    fn wildcard(is_desc: bool, offset: usize) -> Segment {
+        Segment {
+            kind: if is_desc { SEG_DESC_WILDCARD } else { SEG_WILDCARD },
+            from_arena: false,
+            start_neg: false,
+            has_start: false,
+            end_neg: false,
+            has_end: false,
+            key_start: 0,
+            key_end: 0,
+            start_mag: 0,
+            end_mag: 0,
+            offset,
+        }
+    }
+
+    #[total]
+    fn index(idx: SignedIdx, is_desc: bool, offset: usize) -> Segment {
+        Segment {
+            kind: if is_desc { SEG_DESC_INDEX } else { SEG_INDEX },
+            from_arena: false,
+            start_neg: idx.neg,
+            has_start: true,
+            end_neg: false,
+            has_end: false,
+            key_start: 0,
+            key_end: 0,
+            start_mag: idx.mag,
+            end_mag: 0,
+            offset,
+        }
+    }
+
+    #[total]
+    fn slice(
+        has_start: bool,
+        start: SignedIdx,
+        has_end: bool,
+        end: SignedIdx,
+        is_desc: bool,
+        offset: usize,
+    ) -> Segment {
+        Segment {
+            kind: if is_desc { SEG_DESC_SLICE } else { SEG_SLICE },
+            from_arena: false,
+            start_neg: start.neg,
+            has_start,
+            end_neg: end.neg,
+            has_end,
+            key_start: 0,
+            key_end: 0,
+            start_mag: start.mag,
+            end_mag: end.mag,
+            offset,
+        }
+    }
+}
+
+// ---- Bounded index vector primitives (maintain `specs.all_lt nlen` everywhere)
+
+#[inline(always)]
+#[total]
+fn get_idx(xs: &[usize], i: usize, nlen: usize) -> usize
+    requires ok { (i < length xs.now) × specs.all_lt nlen xs.now }
+    ensures lt { result < nlen }
+{
+    xs[i]
+}
+
+#[inline(always)]
+#[total]
+fn push_idx_plain(out: &mut Vec<usize>, idx: usize, nlen: usize)
+    requires ok { (idx < nlen) × specs.all_lt nlen out.old }
+    ensures post { (length out.new ≡ length out.old + 1) × specs.all_lt nlen out.new }
+{
+    out.push(idx);
+}
+
+#[inline(always)]
+#[total]
+fn set_idx(dst: &mut Vec<usize>, k: usize, val: usize, nlen: usize)
+    requires ok { (k < length dst.old) × (val < nlen) × specs.all_lt nlen dst.old }
+    ensures post { (length dst.new ≡ length dst.old) × specs.all_lt nlen dst.new }
+{
+    dst[k] = val;
+}
+
+#[inline(always)]
+#[total]
+fn push_idx(
+    out: &mut Vec<usize>,
+    idx: usize,
+    nlen: usize,
+    cap: usize,
+    need_sort: &mut bool,
+    err_off: usize,
+) -> Result<(), JsonError>
+    requires ok { (idx < nlen) × specs.all_lt nlen out.old }
+    ensures post { specs.all_lt nlen out.new }
+{
+    let len = out.len();
+    if len >= cap {
+        return Err(JsonError::new(ERR_NODE_LIMIT, err_off));
+    }
+    if len > 0 && idx <= out[len - 1] {
+        *need_sort = true;
+    }
+    out.push(idx);
+    Ok(())
+}
+
+// ---- O(k log k) bottom-up iterative mergesort + deduplication for tape indices
+
+#[total]
+fn merge_usize_runs(
+    src: &[usize],
+    dst: &mut Vec<usize>,
+    lo: usize,
+    mid: usize,
+    hi: usize,
+    nlen: usize,
+)
+    requires ok { specs.all_lt nlen src.now × specs.all_lt nlen dst.old }
+    ensures post { (length dst.new ≡ length dst.old) × specs.all_lt nlen dst.new }
+{
+    let n = src.len();
+    if dst.len() != n || lo > mid || mid > hi || hi > n {
+        return;
+    }
+    let mut i = lo;
+    let mut j = mid;
+    let mut k = lo;
+    while k < hi {
+        if i < mid {
+            let vi = get_idx(src, i, nlen);
+            if j >= hi {
+                set_idx(dst, k, vi, nlen);
+                i += 1;
+            } else {
+                let vj = get_idx(src, j, nlen);
+                if vi <= vj {
+                    set_idx(dst, k, vi, nlen);
+                    i += 1;
+                } else {
+                    set_idx(dst, k, vj, nlen);
+                    j += 1;
+                }
+            }
+        } else if j < hi {
+            let vj = get_idx(src, j, nlen);
+            set_idx(dst, k, vj, nlen);
+            j += 1;
+        } else {
+            break;
+        }
+        k += 1;
+    }
+}
+
+#[total]
+fn mergesort_usize_pass(
+    xs: &mut Vec<usize>,
+    scratch: &mut Vec<usize>,
+    width: usize,
+    nlen: usize,
+)
+    requires valid {
+        (1 ≤ width)
+        × (length xs.old ≡ length scratch.old)
+        × specs.all_lt nlen xs.old
+        × specs.all_lt nlen scratch.old
+    }
+    ensures post {
+        (length xs.new ≡ length xs.old)
+        × (length scratch.new ≡ length scratch.old)
+        × specs.all_lt nlen xs.new
+        × specs.all_lt nlen scratch.new
+    }
+{
+    let n = xs.len();
+    let mut lo: usize = 0;
+    while lo < n {
+        let mid = if n - lo < width { n } else { lo + width };
+        let hi = if n - mid < width { n } else { mid + width };
+        merge_usize_runs(xs.as_slice(), scratch, lo, mid, hi, nlen);
+        lo = hi;
+    }
+    let mut cp: usize = 0;
+    while cp < n {
+        let v = get_idx(scratch.as_slice(), cp, nlen);
+        set_idx(xs, cp, v, nlen);
+        cp += 1;
+    }
+}
+
+#[total]
+fn sort_and_dedup_indices(xs: &mut Vec<usize>, nlen: usize) -> Vec<usize>
+    requires ok { specs.all_lt nlen xs.old }
+    ensures post { specs.all_lt nlen result }
+{
+    let n = xs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut scratch: Vec<usize> = Vec::with_capacity(n);
+    let mut init_i: usize = 0;
+    while init_i < n {
+        let v = get_idx(xs.as_slice(), init_i, nlen);
+        push_idx_plain(&mut scratch, v, nlen);
+        init_i += 1;
+    }
+    let mut width: usize = 1;
+    while width < n {
+        mergesort_usize_pass(xs, &mut scratch, width, nlen);
+        match width.checked_mul(2) {
+            Some(next_w) => {
+                width = next_w;
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    let mut out: Vec<usize> = Vec::with_capacity(n);
+    let mut di: usize = 0;
+    while di < n {
+        let v = get_idx(xs.as_slice(), di, nlen);
+        let olen = out.len();
+        if olen == 0 || v != out[olen - 1] {
+            push_idx_plain(&mut out, v, nlen);
+        }
+        di += 1;
+    }
+    out
+}
+
+// ---- JSONPath expression parser (strict subset, iterative, zero recursion)
+
+#[total]
+fn is_unquoted_ascii(b: u8) -> bool {
+    (b >= b'a' && b <= b'z')
+        || (b >= b'A' && b <= b'Z')
+        || (b >= b'0' && b <= b'9')
+        || b == b'_'
+        || b == b'-'
+        || b == b'$'
+}
+
+#[total]
+fn scan_unquoted_name(expr: &[u8], start: usize) -> Result<usize, JsonError>
+    requires in_bounds { start ≤ length expr.now }
+    ensures advances { (end : _) → result ≡ Ok end → (start < end) × (end ≤ length expr.now) }
+{
+    let elen = expr.len();
+    let mut p = start;
+    while p < elen {
+        let b = expr[p];
+        if b < 0x80 {
+            if is_unquoted_ascii(b) {
+                p += 1;
+            } else {
+                break;
+            }
+        } else {
+            let next = match validate_utf8_multibyte(expr, p) {
+                Ok(n) => n,
+                Err(e) => return Err(JsonError::new(ERR_INVALID_JSONPATH, e.offset)),
+            };
+            p = next;
+        }
+    }
+    if p == start {
+        return Err(JsonError::new(ERR_INVALID_JSONPATH, start));
+    }
+    Ok(p)
+}
+
+#[total]
+fn parse_quoted_key(
+    expr: &[u8],
+    start: usize,
+    arena: &mut Vec<u8>,
+) -> Result<QuotedKeyOut, JsonError>
+    requires in_bounds { start < length expr.now }
+    ensures advances { (out : _) → result ≡ Ok out → (start < out.next_pos) × (out.next_pos ≤ length expr.now) }
+{
+    let elen = expr.len();
+    let quote = expr[start];
+    let key_start = arena.len();
+    let mut p = start + 1;
+    while p < elen {
+        let b = expr[p];
+        if b == quote {
+            let after_quote = p + 1;
+            if after_quote >= elen || expr[after_quote] != b']' {
+                return Err(JsonError::new(ERR_INVALID_JSONPATH, after_quote));
+            }
+            return Ok(QuotedKeyOut {
+                key_start,
+                key_end: arena.len(),
+                next_pos: after_quote + 1,
+            });
+        } else if b == b'\\' {
+            if elen - p < 2 {
+                return Err(JsonError::new(ERR_INVALID_JSONPATH, p));
+            }
+            if expr[p + 1] == b'\'' {
+                arena.push(b'\'');
+                p += 2;
+            } else {
+                let esc = match parse_escape(expr, p) {
+                    Ok(o) => o,
+                    Err(e) => return Err(JsonError::new(ERR_INVALID_JSONPATH, e.offset)),
+                };
+                push_utf8_scalar(arena, esc.cp);
+                p = esc.next;
+            }
+        } else if b < 0x20 {
+            return Err(JsonError::new(ERR_INVALID_JSONPATH, p));
+        } else if b < 0x80 {
+            arena.push(b);
+            p += 1;
+        } else {
+            let next = match validate_utf8_multibyte(expr, p) {
+                Ok(n) => n,
+                Err(e) => return Err(JsonError::new(ERR_INVALID_JSONPATH, e.offset)),
+            };
+            arena.extend_from_slice(&expr[p..next]);
+            p = next;
+        }
+    }
+    Err(JsonError::new(ERR_INVALID_JSONPATH, start))
+}
+
+#[total]
+fn parse_signed_usize(tok: &[u8], base_off: usize) -> Result<SignedIdx, JsonError> {
+    let len = tok.len();
+    if len == 0 {
+        return Err(JsonError::new(ERR_INVALID_JSONPATH, base_off));
+    }
+    let mut neg = false;
+    let mut i: usize = 0;
+    if tok[0] == b'-' {
+        neg = true;
+        i = 1;
+        if i >= len {
+            return Err(JsonError::new(ERR_INVALID_JSONPATH, base_off));
+        }
+    }
+    let mut acc: usize = 0;
+    while i < len {
+        let b = tok[i];
+        if b < b'0' || b > b'9' {
+            return Err(JsonError::new(ERR_INVALID_JSONPATH, base_off.saturating_add(i)));
+        }
+        let shifted = match acc.checked_mul(10) {
+            Some(v) => v,
+            None => return Err(JsonError::new(ERR_INVALID_JSONPATH, base_off)),
+        };
+        acc = match shifted.checked_add((b - b'0') as usize) {
+            Some(v) => v,
+            None => return Err(JsonError::new(ERR_INVALID_JSONPATH, base_off)),
+        };
+        i += 1;
+    }
+    if acc == 0 {
+        neg = false;
+    }
+    Ok(SignedIdx { neg, mag: acc })
+}
+
+#[total]
+fn find_closing_bracket(expr: &[u8], start: usize) -> Option<usize>
+    requires in_bounds { start ≤ length expr.now }
+    ensures bounded { (pos : _) → result ≡ Some pos → (start ≤ pos) × (pos < length expr.now) }
+{
+    let elen = expr.len();
+    let mut q = start;
+    while q < elen {
+        if expr[q] == b']' {
+            return Some(q);
+        }
+        q += 1;
+    }
+    None
+}
+
+#[total]
+fn find_single_colon(inner: &[u8], base_off: usize) -> Result<usize, JsonError>
+    ensures bounded { (pos : _) → result ≡ Ok pos → pos ≤ length inner.now }
+{
+    let len = inner.len();
+    let mut found: usize = len;
+    let mut i: usize = 0;
+    while i < len {
+        if inner[i] == b':' {
+            if found < len {
+                return Err(JsonError::new(ERR_INVALID_JSONPATH, base_off.saturating_add(i)));
+            }
+            found = i;
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+#[total]
+fn parse_bracket_segment(
+    expr: &[u8],
+    bracket_off: usize,
+    is_desc: bool,
+    seg_off: usize,
+    arena: &mut Vec<u8>,
+) -> Result<ParsedSeg, JsonError>
+    requires in_bounds { bracket_off < length expr.now }
+    ensures advances { (out : _) → result ≡ Ok out → (bracket_off < out.next_pos) × (out.next_pos ≤ length expr.now) }
+{
+    let elen = expr.len();
+    let p = bracket_off + 1;
+    if p >= elen {
+        return Err(JsonError::new(ERR_INVALID_JSONPATH, bracket_off));
+    }
+    let b = expr[p];
+    if b == b'*' {
+        let close = p + 1;
+        if close >= elen || expr[close] != b']' {
+            return Err(JsonError::new(ERR_INVALID_JSONPATH, close));
+        }
+        return Ok(ParsedSeg {
+            seg: Segment::wildcard(is_desc, seg_off),
+            next_pos: close + 1,
+        });
+    }
+    if b == b'\'' || b == b'"' {
+        let qk = parse_quoted_key(expr, p, arena)?;
+        return Ok(ParsedSeg {
+            seg: Segment::key(true, qk.key_start, qk.key_end, is_desc, seg_off),
+            next_pos: qk.next_pos,
+        });
+    }
+    let close = match find_closing_bracket(expr, p) {
+        Some(c) => c,
+        None => return Err(JsonError::new(ERR_INVALID_JSONPATH, bracket_off)),
+    };
+    let inner = &expr[p..close];
+    if inner.is_empty() {
+        return Err(JsonError::new(ERR_INVALID_JSONPATH, p));
+    }
+    let colon = find_single_colon(inner, p)?;
+    if colon == inner.len() {
+        let idx = parse_signed_usize(inner, p)?;
+        Ok(ParsedSeg {
+            seg: Segment::index(idx, is_desc, seg_off),
+            next_pos: close + 1,
+        })
+    } else {
+        let left = &inner[0..colon];
+        let right = &inner[colon + 1..inner.len()];
+        let zero_idx = SignedIdx { neg: false, mag: 0 };
+        let (has_start, start_idx) = if left.is_empty() {
+            (false, zero_idx)
+        } else {
+            let v = parse_signed_usize(left, p)?;
+            (true, v)
+        };
+        let (has_end, end_idx) = if right.is_empty() {
+            (false, zero_idx)
+        } else {
+            let v = parse_signed_usize(right, p + colon + 1)?;
+            (true, v)
+        };
+        Ok(ParsedSeg {
+            seg: Segment::slice(has_start, start_idx, has_end, end_idx, is_desc, seg_off),
+            next_pos: close + 1,
+        })
+    }
+}
+
+#[total]
+fn parse_jsonpath(
+    expr: &[u8],
+    segs: &mut Vec<Segment>,
+    arena: &mut Vec<u8>,
+) -> Result<(), JsonError> {
+    let elen = expr.len();
+    if elen == 0 || expr[0] != b'$' {
+        return Err(JsonError::new(ERR_INVALID_JSONPATH, 0));
+    }
+    let mut p: usize = 1;
+    while p < elen {
+        let b = expr[p];
+        if b == b'.' {
+            let seg_off = p;
+            if p + 1 < elen && expr[p + 1] == b'.' {
+                let after_dd = p + 2;
+                if after_dd >= elen {
+                    return Err(JsonError::new(ERR_INVALID_JSONPATH, after_dd));
+                }
+                let nb = expr[after_dd];
+                if nb == b'*' {
+                    segs.push(Segment::wildcard(true, seg_off));
+                    p = after_dd + 1;
+                } else if nb == b'[' {
+                    let parsed = parse_bracket_segment(expr, after_dd, true, seg_off, arena)?;
+                    segs.push(parsed.seg);
+                    p = parsed.next_pos;
+                } else {
+                    let name_end = scan_unquoted_name(expr, after_dd)?;
+                    segs.push(Segment::key(false, after_dd, name_end, true, seg_off));
+                    p = name_end;
+                }
+            } else {
+                let after_dot = p + 1;
+                if after_dot >= elen {
+                    return Err(JsonError::new(ERR_INVALID_JSONPATH, after_dot));
+                }
+                if expr[after_dot] == b'*' {
+                    segs.push(Segment::wildcard(false, seg_off));
+                    p = after_dot + 1;
+                } else {
+                    let name_end = scan_unquoted_name(expr, after_dot)?;
+                    segs.push(Segment::key(false, after_dot, name_end, false, seg_off));
+                    p = name_end;
+                }
+            }
+        } else if b == b'[' {
+            let parsed = parse_bracket_segment(expr, p, false, p, arena)?;
+            segs.push(parsed.seg);
+            p = parsed.next_pos;
+        } else {
+            return Err(JsonError::new(ERR_INVALID_JSONPATH, p));
+        }
+    }
+    Ok(())
+}
+
+// ---- Segment evaluation over `Tape` (all iterative, `all_lt`-preserving)
+
+#[total]
+fn is_value_tag(tag: u8) -> bool {
+    tag <= TAG_STRING || tag == TAG_ARRAY_START || tag == TAG_OBJECT_START
+}
+
+#[total]
+fn clamp_slice_bound(neg: bool, mag: usize, arr_len: usize) -> usize {
+    if neg {
+        if mag >= arr_len {
+            0
+        } else {
+            arr_len - mag
+        }
+    } else if mag > arr_len {
+        arr_len
+    } else {
+        mag
+    }
+}
+
+#[total]
+fn count_array_elements(nodes: &[TapeNode], arr_idx: usize) -> usize {
+    let nlen = nodes.len();
+    if arr_idx >= nlen {
+        return 0;
+    }
+    let arr = nodes[arr_idx];
+    if arr.tag != TAG_ARRAY_START {
+        return 0;
+    }
+    let end_idx = if arr.extra < nlen { arr.extra } else { nlen };
+    let mut child = arr_idx + 1;
+    let mut count: usize = 0;
+    while child < end_idx {
+        count += 1;
+        let nxt = next_sibling_idx(nodes, child);
+        if nxt <= child {
+            break;
+        }
+        child = nxt;
+    }
+    count
+}
+
+#[total]
+fn eval_object_key_on_node(
+    input: &[u8],
+    nodes: &[TapeNode],
+    obj_idx: usize,
+    key: &[u8],
+    next: &mut Vec<usize>,
+    cap: usize,
+    need_sort: &mut bool,
+    err_off: usize,
+) -> Result<(), JsonError>
+    requires ok { specs.all_lt (length nodes.now) next.old }
+    ensures post { specs.all_lt (length nodes.now) next.new }
+{
+    let nlen = nodes.len();
+    if obj_idx >= nlen {
+        return Ok(());
+    }
+    let obj = nodes[obj_idx];
+    if obj.tag != TAG_OBJECT_START {
+        return Ok(());
+    }
+    let end_idx = if obj.extra < nlen { obj.extra } else { nlen };
+    let mut child = obj_idx + 1;
+    while child < end_idx {
+        let key_node = nodes[child];
+        if key_node.tag != TAG_KEY {
+            break;
+        }
+        let val_idx = child + 1;
+        if val_idx >= end_idx {
+            break;
+        }
+        if key_matches(input, key_node, key) {
+            push_idx(next, val_idx, nlen, cap, need_sort, err_off)?;
+        }
+        let nxt = next_sibling_idx(nodes, val_idx);
+        if nxt <= child {
+            break;
+        }
+        child = nxt;
+    }
+    Ok(())
+}
+
+#[total]
+fn eval_wildcard_array(
+    nodes: &[TapeNode],
+    arr_idx: usize,
+    next: &mut Vec<usize>,
+    cap: usize,
+    need_sort: &mut bool,
+    err_off: usize,
+) -> Result<(), JsonError>
+    requires ok { specs.all_lt (length nodes.now) next.old }
+    ensures post { specs.all_lt (length nodes.now) next.new }
+{
+    let nlen = nodes.len();
+    if arr_idx >= nlen {
+        return Ok(());
+    }
+    let arr = nodes[arr_idx];
+    if arr.tag != TAG_ARRAY_START {
+        return Ok(());
+    }
+    let end_idx = if arr.extra < nlen { arr.extra } else { nlen };
+    let mut child = arr_idx + 1;
+    while child < end_idx {
+        push_idx(next, child, nlen, cap, need_sort, err_off)?;
+        let nxt = next_sibling_idx(nodes, child);
+        if nxt <= child {
+            break;
+        }
+        child = nxt;
+    }
+    Ok(())
+}
+
+#[total]
+fn eval_wildcard_object(
+    nodes: &[TapeNode],
+    obj_idx: usize,
+    next: &mut Vec<usize>,
+    cap: usize,
+    need_sort: &mut bool,
+    err_off: usize,
+) -> Result<(), JsonError>
+    requires ok { specs.all_lt (length nodes.now) next.old }
+    ensures post { specs.all_lt (length nodes.now) next.new }
+{
+    let nlen = nodes.len();
+    if obj_idx >= nlen {
+        return Ok(());
+    }
+    let obj = nodes[obj_idx];
+    if obj.tag != TAG_OBJECT_START {
+        return Ok(());
+    }
+    let end_idx = if obj.extra < nlen { obj.extra } else { nlen };
+    let mut child = obj_idx + 1;
+    while child < end_idx {
+        if nodes[child].tag != TAG_KEY {
+            break;
+        }
+        let val_idx = child + 1;
+        if val_idx >= end_idx {
+            break;
+        }
+        push_idx(next, val_idx, nlen, cap, need_sort, err_off)?;
+        let nxt = next_sibling_idx(nodes, val_idx);
+        if nxt <= child {
+            break;
+        }
+        child = nxt;
+    }
+    Ok(())
+}
+
+#[total]
+fn eval_wildcard_on_node(
+    nodes: &[TapeNode],
+    cur_idx: usize,
+    next: &mut Vec<usize>,
+    cap: usize,
+    need_sort: &mut bool,
+    err_off: usize,
+) -> Result<(), JsonError>
+    requires ok { specs.all_lt (length nodes.now) next.old }
+    ensures post { specs.all_lt (length nodes.now) next.new }
+{
+    if cur_idx >= nodes.len() {
+        return Ok(());
+    }
+    let tag = nodes[cur_idx].tag;
+    if tag == TAG_ARRAY_START {
+        eval_wildcard_array(nodes, cur_idx, next, cap, need_sort, err_off)
+    } else if tag == TAG_OBJECT_START {
+        eval_wildcard_object(nodes, cur_idx, next, cap, need_sort, err_off)
+    } else {
+        Ok(())
+    }
+}
+
+#[total]
+fn eval_array_index_on_node(
+    nodes: &[TapeNode],
+    arr_idx: usize,
+    neg: bool,
+    mag: usize,
+    next: &mut Vec<usize>,
+    cap: usize,
+    need_sort: &mut bool,
+    err_off: usize,
+) -> Result<(), JsonError>
+    requires ok { specs.all_lt (length nodes.now) next.old }
+    ensures post { specs.all_lt (length nodes.now) next.new }
+{
+    let nlen = nodes.len();
+    if arr_idx >= nlen {
+        return Ok(());
+    }
+    let arr = nodes[arr_idx];
+    if arr.tag != TAG_ARRAY_START {
+        return Ok(());
+    }
+    let target = if neg {
+        let arr_len = count_array_elements(nodes, arr_idx);
+        if mag == 0 || mag > arr_len {
+            return Ok(());
+        }
+        arr_len - mag
+    } else {
+        mag
+    };
+    let end_idx = if arr.extra < nlen { arr.extra } else { nlen };
+    let mut child = arr_idx + 1;
+    let mut elem_i: usize = 0;
+    while child < end_idx {
+        if elem_i == target {
+            push_idx(next, child, nlen, cap, need_sort, err_off)?;
+            return Ok(());
+        }
+        elem_i += 1;
+        let nxt = next_sibling_idx(nodes, child);
+        if nxt <= child {
+            break;
+        }
+        child = nxt;
+    }
+    Ok(())
+}
+
+#[total]
+fn eval_array_slice_on_node(
+    nodes: &[TapeNode],
+    arr_idx: usize,
+    seg: Segment,
+    next: &mut Vec<usize>,
+    cap: usize,
+    need_sort: &mut bool,
+    err_off: usize,
+) -> Result<(), JsonError>
+    requires ok { specs.all_lt (length nodes.now) next.old }
+    ensures post { specs.all_lt (length nodes.now) next.new }
+{
+    let nlen = nodes.len();
+    if arr_idx >= nlen {
+        return Ok(());
+    }
+    let arr = nodes[arr_idx];
+    if arr.tag != TAG_ARRAY_START {
+        return Ok(());
+    }
+    let arr_len = count_array_elements(nodes, arr_idx);
+    let lo = if seg.has_start {
+        clamp_slice_bound(seg.start_neg, seg.start_mag, arr_len)
+    } else {
+        0
+    };
+    let hi = if seg.has_end {
+        clamp_slice_bound(seg.end_neg, seg.end_mag, arr_len)
+    } else {
+        arr_len
+    };
+    if lo >= hi {
+        return Ok(());
+    }
+    let end_idx = if arr.extra < nlen { arr.extra } else { nlen };
+    let mut child = arr_idx + 1;
+    let mut elem_i: usize = 0;
+    while child < end_idx && elem_i < hi {
+        if elem_i >= lo {
+            push_idx(next, child, nlen, cap, need_sort, err_off)?;
+        }
+        elem_i += 1;
+        let nxt = next_sibling_idx(nodes, child);
+        if nxt <= child {
+            break;
+        }
+        child = nxt;
+    }
+    Ok(())
+}
+
+#[total]
+fn eval_desc_key_on_node(
+    input: &[u8],
+    nodes: &[TapeNode],
+    cur_idx: usize,
+    key: &[u8],
+    next: &mut Vec<usize>,
+    cap: usize,
+    need_sort: &mut bool,
+    err_off: usize,
+) -> Result<(), JsonError>
+    requires ok { specs.all_lt (length nodes.now) next.old }
+    ensures post { specs.all_lt (length nodes.now) next.new }
+{
+    let nlen = nodes.len();
+    if cur_idx >= nlen {
+        return Ok(());
+    }
+    let node = nodes[cur_idx];
+    if node.tag != TAG_ARRAY_START && node.tag != TAG_OBJECT_START {
+        return Ok(());
+    }
+    let end_idx = if node.extra < nlen { node.extra } else { nlen };
+    let mut idx = cur_idx + 1;
+    while idx < end_idx {
+        let k = nodes[idx];
+        if k.tag == TAG_KEY && idx + 1 < end_idx && key_matches(input, k, key) {
+            push_idx(next, idx + 1, nlen, cap, need_sort, err_off)?;
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+#[total]
+fn eval_desc_wildcard_on_node(
+    nodes: &[TapeNode],
+    cur_idx: usize,
+    next: &mut Vec<usize>,
+    cap: usize,
+    need_sort: &mut bool,
+    err_off: usize,
+) -> Result<(), JsonError>
+    requires ok { specs.all_lt (length nodes.now) next.old }
+    ensures post { specs.all_lt (length nodes.now) next.new }
+{
+    let nlen = nodes.len();
+    if cur_idx >= nlen {
+        return Ok(());
+    }
+    let node = nodes[cur_idx];
+    if node.tag != TAG_ARRAY_START && node.tag != TAG_OBJECT_START {
+        return Ok(());
+    }
+    let end_idx = if node.extra < nlen { node.extra } else { nlen };
+    let mut idx = cur_idx + 1;
+    while idx < end_idx {
+        if is_value_tag(nodes[idx].tag) {
+            push_idx(next, idx, nlen, cap, need_sort, err_off)?;
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+#[total]
+fn eval_desc_index_on_node(
+    nodes: &[TapeNode],
+    cur_idx: usize,
+    neg: bool,
+    mag: usize,
+    next: &mut Vec<usize>,
+    cap: usize,
+    need_sort: &mut bool,
+    err_off: usize,
+) -> Result<(), JsonError>
+    requires ok { specs.all_lt (length nodes.now) next.old }
+    ensures post { specs.all_lt (length nodes.now) next.new }
+{
+    let nlen = nodes.len();
+    if cur_idx >= nlen {
+        return Ok(());
+    }
+    let node = nodes[cur_idx];
+    if node.tag != TAG_ARRAY_START && node.tag != TAG_OBJECT_START {
+        return Ok(());
+    }
+    let end_idx = if node.extra < nlen { node.extra } else { nlen };
+    let mut idx = cur_idx;
+    while idx < end_idx {
+        if nodes[idx].tag == TAG_ARRAY_START {
+            eval_array_index_on_node(nodes, idx, neg, mag, next, cap, need_sort, err_off)?;
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+#[total]
+fn eval_desc_slice_on_node(
+    nodes: &[TapeNode],
+    cur_idx: usize,
+    seg: Segment,
+    next: &mut Vec<usize>,
+    cap: usize,
+    need_sort: &mut bool,
+    err_off: usize,
+) -> Result<(), JsonError>
+    requires ok { specs.all_lt (length nodes.now) next.old }
+    ensures post { specs.all_lt (length nodes.now) next.new }
+{
+    let nlen = nodes.len();
+    if cur_idx >= nlen {
+        return Ok(());
+    }
+    let node = nodes[cur_idx];
+    if node.tag != TAG_ARRAY_START && node.tag != TAG_OBJECT_START {
+        return Ok(());
+    }
+    let end_idx = if node.extra < nlen { node.extra } else { nlen };
+    let mut idx = cur_idx;
+    while idx < end_idx {
+        if nodes[idx].tag == TAG_ARRAY_START {
+            eval_array_slice_on_node(nodes, idx, seg, next, cap, need_sort, err_off)?;
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+#[total]
+fn eval_segment(
+    input: &[u8],
+    nodes: &[TapeNode],
+    expr: &[u8],
+    arena: &[u8],
+    seg: Segment,
+    cur: &[usize],
+    cap: usize,
+) -> Result<Vec<usize>, JsonError>
+    requires ok { specs.all_lt (length nodes.now) cur.now }
+    ensures ok_post { (res : _) → result ≡ Ok res → specs.all_lt (length nodes.now) res }
+{
+    let nlen = nodes.len();
+    let clen = cur.len();
+    let key_slice = if seg.from_arena {
+        if seg.key_start <= seg.key_end && seg.key_end <= arena.len() {
+            &arena[seg.key_start..seg.key_end]
+        } else {
+            &[]
+        }
+    } else if seg.key_start <= seg.key_end && seg.key_end <= expr.len() {
+        &expr[seg.key_start..seg.key_end]
+    } else {
+        &[]
+    };
+
+    let mut next: Vec<usize> = Vec::new();
+    let mut need_sort = false;
+    let mut has_cover = false;
+    let mut cover_start: usize = 0;
+    let mut cover_end: usize = 0;
+    let is_desc = seg.kind >= SEG_DESC_KEY;
+
+    let mut ci: usize = 0;
+    while ci < clen {
+        let c = get_idx(cur, ci, nlen);
+        if is_desc {
+            let node = nodes[c];
+            let is_container = node.tag == TAG_ARRAY_START || node.tag == TAG_OBJECT_START;
+            let end_idx = if node.extra < nlen { node.extra } else { nlen };
+            if is_container && !(has_cover && c >= cover_start && end_idx <= cover_end) {
+                if seg.kind == SEG_DESC_KEY {
+                    eval_desc_key_on_node(
+                        input,
+                        nodes,
+                        c,
+                        key_slice,
+                        &mut next,
+                        cap,
+                        &mut need_sort,
+                        seg.offset,
+                    )?;
+                } else if seg.kind == SEG_DESC_WILDCARD {
+                    eval_desc_wildcard_on_node(
+                        nodes,
+                        c,
+                        &mut next,
+                        cap,
+                        &mut need_sort,
+                        seg.offset,
+                    )?;
+                } else if seg.kind == SEG_DESC_INDEX {
+                    eval_desc_index_on_node(
+                        nodes,
+                        c,
+                        seg.start_neg,
+                        seg.start_mag,
+                        &mut next,
+                        cap,
+                        &mut need_sort,
+                        seg.offset,
+                    )?;
+                } else if seg.kind == SEG_DESC_SLICE {
+                    eval_desc_slice_on_node(
+                        nodes,
+                        c,
+                        seg,
+                        &mut next,
+                        cap,
+                        &mut need_sort,
+                        seg.offset,
+                    )?;
+                }
+                if !has_cover || end_idx > cover_end {
+                    has_cover = true;
+                    cover_start = c;
+                    cover_end = end_idx;
+                }
+            }
+        } else if seg.kind == SEG_KEY {
+            eval_object_key_on_node(
+                input,
+                nodes,
+                c,
+                key_slice,
+                &mut next,
+                cap,
+                &mut need_sort,
+                seg.offset,
+            )?;
+        } else if seg.kind == SEG_WILDCARD {
+            eval_wildcard_on_node(nodes, c, &mut next, cap, &mut need_sort, seg.offset)?;
+        } else if seg.kind == SEG_INDEX {
+            eval_array_index_on_node(
+                nodes,
+                c,
+                seg.start_neg,
+                seg.start_mag,
+                &mut next,
+                cap,
+                &mut need_sort,
+                seg.offset,
+            )?;
+        } else if seg.kind == SEG_SLICE {
+            eval_array_slice_on_node(nodes, c, seg, &mut next, cap, &mut need_sort, seg.offset)?;
+        }
+        ci += 1;
+    }
+
+    if need_sort {
+        Ok(sort_and_dedup_indices(&mut next, nlen))
+    } else {
+        Ok(next)
+    }
+}
+
+#[total]
+pub(crate) fn query_jsonpath_with_cap(
+    input: &[u8],
+    tape: &Tape,
+    expr: &[u8],
+    cap: usize,
+) -> Result<Vec<usize>, JsonError>
+    ensures in_bounds { (res : _) → result ≡ Ok res → specs.all_lt (length tape.now.nodes) res }
+{
+    let mut segs: Vec<Segment> = Vec::new();
+    let mut arena: Vec<u8> = Vec::new();
+    parse_jsonpath(expr, &mut segs, &mut arena)?;
+
+    let nodes = tape.nodes.as_slice();
+    let nlen = nodes.len();
+    if nlen == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut cur: Vec<usize> = Vec::with_capacity(1);
+    let mut init_sort = false;
+    push_idx(&mut cur, 0, nlen, cap, &mut init_sort, 0)?;
+
+    let slen = segs.len();
+    let mut si: usize = 0;
+    while si < slen {
+        if cur.is_empty() {
+            break;
+        }
+        cur = eval_segment(
+            input,
+            nodes,
+            expr,
+            arena.as_slice(),
+            segs[si],
+            cur.as_slice(),
+            cap,
+        )?;
+        si += 1;
+    }
+    Ok(cur)
+}
+
+/// Evaluates a JSONPath expression against a parsed `Tape`, returning matching tape node
+/// indices in deterministic document order.
+#[total]
+pub fn query_jsonpath(input: &[u8], tape: &Tape, expr: &[u8]) -> Result<Vec<usize>, JsonError>
+    ensures in_bounds { (res : _) → result ≡ Ok res → specs.all_lt (length tape.now.nodes) res }
+{
+    query_jsonpath_with_cap(input, tape, expr, DEFAULT_MAX_NODES)
+}

@@ -30,6 +30,7 @@ pub const ERR_INVALID_POINTER: u32 = 12;
 pub const ERR_NULL_POINTER: u32 = 13;
 pub const ERR_NOT_FOUND: u32 = 14;
 pub const ERR_DUPLICATE_KEY: u32 = 15;
+pub const ERR_INVALID_JSONPATH: u32 = 16;
 
 pub const OPT_REJECT_DUPLICATE_KEYS: u32 = 1;
 
@@ -201,6 +202,8 @@ pub fn error_message(code: u32) -> &'static str {
         "value not found"
     } else if code == ERR_DUPLICATE_KEY {
         "duplicate key in object"
+    } else if code == ERR_INVALID_JSONPATH {
+        "invalid JSONPath expression"
     } else {
         "unknown error"
     }

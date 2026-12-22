@@ -223,7 +223,7 @@ pub(crate) fn validate_escape(input: &[u8], pos: usize) -> Result<usize, JsonErr
 }
 
 #[total]
-fn push_utf8_scalar(out: &mut Vec<u8>, cp: u32)
+pub(crate) fn push_utf8_scalar(out: &mut Vec<u8>, cp: u32)
     ensures preserves_utf8 {
         utf8_spec.valid_utf8 out.old → utf8_spec.valid_scalar cp → utf8_spec.valid_utf8 out.new
     }

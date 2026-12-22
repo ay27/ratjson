@@ -13,8 +13,9 @@ import ratjson
 class TestRatJson(unittest.TestCase):
     def test_version_and_abi_layout(self) -> None:
         self.assertEqual(ratjson.version(), ratjson.VERSION)
-        self.assertEqual(ratjson.version(), 0x000300)
+        self.assertEqual(ratjson.version(), 0x000400)
         self.assertEqual(ratjson.ERR_DUPLICATE_KEY, 15)
+        self.assertEqual(ratjson.ERR_INVALID_JSONPATH, 16)
         self.assertEqual(ratjson.OPT_REJECT_DUPLICATE_KEYS, 1)
         self.assertEqual(ratjson.DIFF_ADDED, 1)
         self.assertEqual(ratjson.DIFF_REMOVED, 2)
@@ -334,6 +335,84 @@ class TestRatJson(unittest.TestCase):
         for bad_flt in (b"abc", b"", b"1e400"):
             with self.assertRaises(ratjson.RatJsonError, msg=repr(bad_flt)):
                 ratjson.parse_f64(bad_flt)
+
+    def test_jsonpath(self) -> None:
+        payload = (
+            '{'
+            '"store": {'
+            '"name": "books", '
+            '"book": ['
+            '{"title": "A", "price": 10}, '
+            '{"title": "B", "price": 20}, '
+            '{"title": "C", "price": 30}, '
+            '{"title": "D", "price": 40}'
+            ']'
+            '}, '
+            '"a.b": {"c\'d": 1, "e\\"f": 2, "nl\\n1": 3, "emoji": "\\uD83D\\uDE00"}, '
+            '"deep": {"name": "outer", "nested": {"name": "inner"}}, '
+            '"pair": {"a": {"a": {"b": 7}, "b": 8}}'
+            '}'
+        ).encode("utf-8")
+        full = json.loads(payload)
+
+        with ratjson.parse(payload) as doc:
+            self.assertEqual(doc.jsonpath("$"), [full])
+            self.assertEqual(doc.jsonpath_indices("$"), [0])
+            self.assertEqual(doc.jsonpath(b"$.store.name"), ["books"])
+            self.assertEqual(doc.jsonpath(bytearray(b"$.store.book[*].title")), ["A", "B", "C", "D"])
+            self.assertEqual(doc.jsonpath("$.store.book.*"), full["store"]["book"])
+            self.assertEqual(doc.jsonpath("$.store.name.*"), [])
+            self.assertEqual(doc.jsonpath("$.store.book[0].price"), [10])
+            self.assertEqual(doc.jsonpath("$.store.book[-1].title"), ["D"])
+            self.assertEqual(doc.jsonpath("$.store.book[99]"), [])
+            self.assertEqual(doc.jsonpath("$.store.book[-99]"), [])
+            self.assertEqual(doc.jsonpath("$.store.book[1:3].title"), ["B", "C"])
+            self.assertEqual(doc.jsonpath("$.store.book[:2].price"), [10, 20])
+            self.assertEqual(doc.jsonpath("$.store.book[2:].price"), [30, 40])
+            self.assertEqual(doc.jsonpath("$.store.book[-2:].title"), ["C", "D"])
+            self.assertEqual(doc.jsonpath("$.store.book[:].price"), [10, 20, 30, 40])
+            self.assertEqual(doc.jsonpath("$.store.book[3:1]"), [])
+            self.assertEqual(doc.jsonpath("$['a.b'][\"c'd\"]"), [1])
+            self.assertEqual(doc.jsonpath("$['a.b']['c\\'d']"), [1])
+            self.assertEqual(doc.jsonpath("$['a.b'][\"e\\\"f\"]"), [2])
+            self.assertEqual(doc.jsonpath("$['a.b']['nl\\n1']"), [3])
+            self.assertEqual(doc.jsonpath("$['\\u0061.b'].emoji"), ["\U0001f600"])
+            self.assertEqual(doc.jsonpath("$..name"), ["books", "outer", "inner"])
+            self.assertEqual(doc.jsonpath("$.deep..['name']"), ["outer", "inner"])
+            self.assertEqual(doc.jsonpath("$.store.book[0]..*"), ["A", 10])
+            self.assertEqual(doc.jsonpath("$.store.book[0]..[*]"), ["A", 10])
+            self.assertEqual(doc.jsonpath("$.pair..a..b"), [7, 8])
+            self.assertEqual(doc.jsonpath("$.missing"), [])
+
+            indices = doc.jsonpath_indices("$.store.book[*].price")
+            self.assertEqual(len(indices), 4)
+            self.assertEqual([doc.to_python(i) for i in indices], [10, 20, 30, 40])
+
+            for bad in ("", "a", "$.", "$[", "$[?(@.x)]", "$[1:2:3]", "$['unclosed", "$[+1]", "$.bad key"):
+                with self.assertRaises(ratjson.RatJsonError, msg=repr(bad)) as ctx:
+                    doc.jsonpath(bad)
+                self.assertEqual(ctx.exception.code, ratjson.ERR_INVALID_JSONPATH)
+
+        with self.assertRaises(ValueError):
+            doc.jsonpath("$")
+        with self.assertRaises(ValueError):
+            doc.jsonpath_indices("$")
+
+        # Exercise >64-entry dynamic buffer growth path.
+        big_arr = json.dumps(list(range(100))).encode("utf-8")
+        self.assertEqual(ratjson.jsonpath(big_arr, "$[*]"), list(range(100)))
+        self.assertEqual(ratjson.jsonpath(b'{"a":1,"b":2}', "$.*"), [1, 2])
+        self.assertEqual(ratjson.jsonpath('{"cn":"你好"}', "$.cn"), ["你好"])
+
+        with self.assertRaises(ratjson.RatJsonError) as dup_ctx:
+            ratjson.jsonpath(b'{"a":1,"a":2}', "$.a", reject_duplicate_keys=True)
+        self.assertEqual(dup_ctx.exception.code, ratjson.ERR_DUPLICATE_KEY)
+        with self.assertRaises(ratjson.RatJsonError) as depth_ctx:
+            ratjson.jsonpath(b"[[[1]]]", "$", max_depth=2)
+        self.assertEqual(depth_ctx.exception.code, ratjson.ERR_DEPTH_LIMIT)
+        with self.assertRaises(ratjson.RatJsonError) as nodes_ctx:
+            ratjson.jsonpath(b"[1,2,3]", "$", max_nodes=3)
+        self.assertEqual(nodes_ctx.exception.code, ratjson.ERR_NODE_LIMIT)
 
 
 if __name__ == "__main__":

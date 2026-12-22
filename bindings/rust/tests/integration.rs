@@ -1,9 +1,9 @@
 use ratjson::{
     DIFF_ADDED, DIFF_CHANGED, DIFF_REMOVED, ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_DUPLICATE_KEY,
-    ERR_INVALID_ESCAPE, ERR_INVALID_LITERAL, ERR_INVALID_NUMBER, ERR_INVALID_POINTER,
-    ERR_INVALID_SURROGATE, ERR_INVALID_UTF8, ERR_NODE_LIMIT, ERR_NOT_FOUND, ERR_TRAILING_DATA,
-    ERR_UNEXPECTED_EOF, Library, OPT_REJECT_DUPLICATE_KEYS, ParseOptions, RatJsonNode,
-    TAG_ARRAY_START, TAG_NUMBER, TAG_OBJECT_START, TAG_STRING, TAG_TRUE, VERSION,
+    ERR_INVALID_ESCAPE, ERR_INVALID_JSONPATH, ERR_INVALID_LITERAL, ERR_INVALID_NUMBER,
+    ERR_INVALID_POINTER, ERR_INVALID_SURROGATE, ERR_INVALID_UTF8, ERR_NODE_LIMIT, ERR_NOT_FOUND,
+    ERR_TRAILING_DATA, ERR_UNEXPECTED_EOF, Library, OPT_REJECT_DUPLICATE_KEYS, ParseOptions,
+    RatJsonNode, TAG_ARRAY_START, TAG_NUMBER, TAG_OBJECT_START, TAG_STRING, TAG_TRUE, VERSION,
 };
 
 fn open_lib() -> Library {
@@ -14,8 +14,9 @@ fn open_lib() -> Library {
 fn version_and_struct_layout() {
     let lib = open_lib();
     assert_eq!(lib.version(), VERSION);
-    assert_eq!(lib.version(), 0x000300);
+    assert_eq!(lib.version(), 0x000400);
     assert_eq!(ERR_DUPLICATE_KEY, 15);
+    assert_eq!(ERR_INVALID_JSONPATH, 16);
     assert_eq!(OPT_REJECT_DUPLICATE_KEYS, 1);
     assert_eq!(DIFF_ADDED, 1);
     assert_eq!(DIFF_REMOVED, 2);
@@ -316,4 +317,141 @@ fn parse_i64_and_parse_f64() {
     for bad in [b"abc".as_slice(), b"", b"1e400"] {
         assert!(lib.parse_f64(bad).is_err(), "expected error for {bad:?}");
     }
+}
+
+#[test]
+fn jsonpath_queries_and_errors() {
+    let lib = open_lib();
+    let input = br#"{"store":{"name":"books","book":[{"title":"A","price":10},{"title":"B","price":20},{"title":"C","price":30},{"title":"D","price":40}]},"a.b":{"c'd":1,"e\"f":2,"nl\n1":3,"emoji":"\uD83D\uDE00"},"deep":{"name":"outer","nested":{"name":"inner"}},"pair":{"a":{"a":{"b":7},"b":8}}}"#;
+    let doc = lib.parse(input).unwrap();
+
+    let root = doc.jsonpath("$").unwrap();
+    assert_eq!(root.len(), 1);
+    assert_eq!(root[0].index(), 0);
+
+    let name = doc.jsonpath("$.store.name").unwrap();
+    assert_eq!(name.len(), 1);
+    assert_eq!(name[0].as_str().unwrap(), "books");
+
+    let titles: Vec<String> = doc
+        .jsonpath("$.store.book[*].title")
+        .unwrap()
+        .into_iter()
+        .map(|n| n.unescaped_string().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["A", "B", "C", "D"]);
+
+    assert_eq!(doc.jsonpath("$.store.book.*").unwrap().len(), 4);
+    assert!(doc.jsonpath("$.store.name.*").unwrap().is_empty());
+
+    assert_eq!(doc.jsonpath("$.store.book[0].price").unwrap()[0].raw_bytes(), b"10");
+    assert_eq!(doc.jsonpath("$.store.book[-1].title").unwrap()[0].as_str().unwrap(), "D");
+    assert!(doc.jsonpath("$.store.book[99]").unwrap().is_empty());
+    assert!(doc.jsonpath("$.store.book[-99]").unwrap().is_empty());
+
+    let slice_mid: Vec<&str> = doc
+        .jsonpath("$.store.book[1:3].title")
+        .unwrap()
+        .into_iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    assert_eq!(slice_mid, vec!["B", "C"]);
+
+    let slice_head: Vec<&[u8]> = doc
+        .jsonpath("$.store.book[:2].price")
+        .unwrap()
+        .into_iter()
+        .map(|n| n.raw_bytes())
+        .collect();
+    assert_eq!(slice_head, vec![b"10".as_slice(), b"20"]);
+
+    let slice_tail: Vec<&[u8]> = doc
+        .jsonpath("$.store.book[2:].price")
+        .unwrap()
+        .into_iter()
+        .map(|n| n.raw_bytes())
+        .collect();
+    assert_eq!(slice_tail, vec![b"30".as_slice(), b"40"]);
+
+    let slice_neg: Vec<&str> = doc
+        .jsonpath("$.store.book[-2:].title")
+        .unwrap()
+        .into_iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    assert_eq!(slice_neg, vec!["C", "D"]);
+
+    assert_eq!(doc.jsonpath("$.store.book[:].price").unwrap().len(), 4);
+    assert!(doc.jsonpath("$.store.book[3:1]").unwrap().is_empty());
+
+    assert_eq!(doc.jsonpath("$['a.b'][\"c'd\"]").unwrap()[0].raw_bytes(), b"1");
+    assert_eq!(doc.jsonpath("$['a.b']['c\\'d']").unwrap()[0].raw_bytes(), b"1");
+    assert_eq!(doc.jsonpath("$['a.b'][\"e\\\"f\"]").unwrap()[0].raw_bytes(), b"2");
+    assert_eq!(doc.jsonpath("$['a.b']['nl\\n1']").unwrap()[0].raw_bytes(), b"3");
+    assert_eq!(
+        doc.jsonpath("$['\\u0061.b'].emoji")
+            .unwrap()[0]
+            .unescaped_string()
+            .unwrap(),
+        "\u{1F600}"
+    );
+
+    let names: Vec<&str> = doc
+        .jsonpath("$..name")
+        .unwrap()
+        .into_iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["books", "outer", "inner"]);
+
+    let deep_names: Vec<&str> = doc
+        .jsonpath("$.deep..['name']")
+        .unwrap()
+        .into_iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    assert_eq!(deep_names, vec!["outer", "inner"]);
+
+    let desc_vals: Vec<&[u8]> = doc
+        .jsonpath("$.store.book[0]..*")
+        .unwrap()
+        .into_iter()
+        .map(|n| n.raw_bytes())
+        .collect();
+    assert_eq!(desc_vals, vec![b"A".as_slice(), b"10"]);
+    assert_eq!(doc.jsonpath("$.store.book[0]..[*]").unwrap().len(), 2);
+
+    let pair_b: Vec<&[u8]> = doc
+        .jsonpath("$.pair..a..b")
+        .unwrap()
+        .into_iter()
+        .map(|n| n.raw_bytes())
+        .collect();
+    assert_eq!(pair_b, vec![b"7".as_slice(), b"8"]);
+
+    assert!(doc.jsonpath("$.missing").unwrap().is_empty());
+
+    for bad in [
+        "",
+        "a",
+        "$.",
+        "$[",
+        "$[?(@.x)]",
+        "$[1:2:3]",
+        "$['unclosed",
+        "$[+1]",
+        "$.bad key",
+    ] {
+        let err = doc.jsonpath(bad).err().unwrap();
+        assert_eq!(err.code, ERR_INVALID_JSONPATH, "expected invalid jsonpath for {bad:?}");
+    }
+
+    // Exercise >64-entry dynamic heap buffer growth path.
+    let big_items = (0..100).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let big_json = format!("[{big_items}]");
+    let big_doc = lib.parse(big_json.as_bytes()).unwrap();
+    let big_hits = big_doc.jsonpath("$[*]").unwrap();
+    assert_eq!(big_hits.len(), 100);
+    assert_eq!(big_hits[0].raw_bytes(), b"0");
+    assert_eq!(big_hits[99].raw_bytes(), b"99");
 }

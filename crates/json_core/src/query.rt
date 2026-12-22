@@ -75,7 +75,7 @@ pub(crate) fn next_sibling_idx(nodes: &[TapeNode], val_idx: usize) -> usize {
 }
 
 #[total]
-fn key_matches(input: &[u8], node: TapeNode, target: &[u8]) -> bool {
+pub(crate) fn key_matches(input: &[u8], node: TapeNode, target: &[u8]) -> bool {
     if node.start > node.end || node.end > input.len() {
         return false;
     }

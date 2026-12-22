@@ -15,9 +15,12 @@ pub from Num use *
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front, at_set_other, at_set_same
 from Rattle.json_core.crate.needs use
+    jsonpath-push_idx-returns-clause-post-goal,
+    jsonpath-push_idx_plain-returns-clause-post-goal,
+    jsonpath-set_idx-returns-clause-post-goal,
     parser-patch_container-returns-clause-nodes_ok-goal,
     parser-push_node-returns-clause-ok_post-goal
-from Rattle.json_core.specs use valid_node, valid_nodes, valid_tape
+from Rattle.json_core.specs use all_lt, valid_node, valid_nodes, valid_tape
 from Rattle.json_core.types use types-TapeNode
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -73,7 +76,54 @@ valid_nodes-set ilen nodes idx node hidx hn hnode i x hget =
       grind (hlen, hn i x old_eq)
   ]
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc, valid_node-mono, valid_nodes-push, valid_nodes-set, length-map_bool, map_bool-append, map_bool-take, get_elem?-map_bool-some, get_elem?-map_bool-none, get_or-map_bool)
+pub all_lt-nil : (bound : ℕ) → all_lt bound []
+all_lt-nil bound i v hget = absurd (grind (hget, get_elem?-eq-none))
+
+pub all_lt-get :
+  (bound : ℕ) (xs : List ℕ) (i v : ℕ) →
+  all_lt bound xs →
+  get_elem? xs i ≡ Some v →
+  v < bound
+all_lt-get bound xs i v hxs hget = hxs i v hget
+
+pub all_lt-push :
+  (bound : ℕ) (xs : List ℕ) (x : ℕ) →
+  all_lt bound xs →
+  x < bound →
+  all_lt bound (xs ++ [ x ])
+all_lt-push bound xs x hxs hx i v hget =
+  let hlen : length (xs ++ [ x ]) ≡ length xs + 1 = grind (lengths) in
+  let cases : (i < length xs) ⊎ (i ≡ length xs) ⊎ (length xs < i) = omega in
+  elim cases [
+    inl lt ↦
+      let old_eq : get_elem? xs i ≡ Some v = sym (at_front xs [ x ] i lt) ∙ hget in
+      hxs i v old_eq
+    | inr rest ↦ elim rest [
+        inl eq ↦
+          let x_eq : Some x ≡ Some v = sym (at_back xs [ x ] i 0 omega) ∙ hget in
+          grind (x_eq, hx)
+        | inr gt ↦ absurd (grind (gt, hlen, hget, get_elem?-eq-none))
+      ]
+  ]
+
+pub all_lt-set :
+  (bound : ℕ) (xs : List ℕ) (idx x : ℕ) →
+  idx < length xs →
+  all_lt bound xs →
+  x < bound →
+  all_lt bound (set xs idx x)
+all_lt-set bound xs idx x hidx hxs hx i v hget =
+  let cases : (i ≡ idx) ⊎ (i ≢ idx) = grind in
+  elim cases [
+    inl eq ↦
+      let x_eq : x ≡ v = grind (eq, hidx, hget, at_set_same) in
+      grind (x_eq, hx)
+    | inr neq ↦
+      let old_eq : get_elem? xs i ≡ Some v = sym (at_set_other xs idx i x neq) ∙ hget in
+      hxs i v old_eq
+  ]
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc, valid_node-mono, valid_nodes-push, valid_nodes-set, all_lt-nil, all_lt-get, all_lt-push, all_lt-set, length-map_bool, map_bool-append, map_bool-take, get_elem?-map_bool-some, get_elem?-map_bool-none, get_or-map_bool)
 
 pub parser-push_node-returns-clause-ok_post {𝓁} : parser-push_node-returns-clause-ok_post-goal {𝓁}
 parser-push_node-returns-clause-ok_post known idx heq =
@@ -105,3 +155,27 @@ parser-patch_container-returns-clause-nodes_ok known =
       known.requires.nodes_ok
       hnew in
   grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, hset)
+
+pub jsonpath-push_idx_plain-returns-clause-post {𝓁} : jsonpath-push_idx_plain-returns-clause-post-goal {𝓁}
+jsonpath-push_idx_plain-returns-clause-post known =
+  let hlen : length (known.args.out.old ++ [ known.args.idx ]) ≡ length known.args.out.old + 1 = grind (lengths) in
+  let hall : all_lt known.args.nlen (known.args.out.old ++ [ known.args.idx ]) =
+    all_lt-push known.args.nlen known.args.out.old known.args.idx known.requires.ok.1 known.requires.ok.0 in
+  ( grind (known.push.ensures.value, hlen)
+  , grind (known.push.ensures.value, hall)
+  )
+
+pub jsonpath-set_idx-returns-clause-post {𝓁} : jsonpath-set_idx-returns-clause-post-goal {𝓁}
+jsonpath-set_idx-returns-clause-post known =
+  let hset : all_lt known.args.nlen (set known.args.dst.old known.args.k known.args.val) =
+    all_lt-set known.args.nlen known.args.dst.old known.args.k known.args.val
+      known.requires.ok.0 known.requires.ok.2 known.requires.ok.1 in
+  ( grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, lengths)
+  , grind (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, hset)
+  )
+
+pub jsonpath-push_idx-returns-clause-post {𝓁} : jsonpath-push_idx-returns-clause-post-goal {𝓁}
+jsonpath-push_idx-returns-clause-post known =
+  let hall : all_lt known.args.nlen (known.args.out.old ++ [ known.args.idx ]) =
+    all_lt-push known.args.nlen known.args.out.old known.args.idx known.requires.ok.1 known.requires.ok.0 in
+  grind (known.push.ensures.value, hall)

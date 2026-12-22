@@ -2,7 +2,7 @@
 
 use json_core::ParseOptions;
 
-pub const VERSION_TEXT: &str = "ratjson 0.3.0\n";
+pub const VERSION_TEXT: &str = "ratjson 0.4.0\n";
 pub const DEFAULT_PRETTY_INDENT: usize = 2;
 pub const MAX_PRETTY_INDENT: usize = 64;
 pub const DEFAULT_BENCH_ITERS: usize = 10;
@@ -48,6 +48,13 @@ pub enum CliAction {
         input: String,
         opts: ParseOptions,
     },
+    Query {
+        raw: bool,
+        count: bool,
+        expr: String,
+        input: String,
+        opts: ParseOptions,
+    },
     Stats {
         input: String,
         opts: ParseOptions,
@@ -74,7 +81,7 @@ pub enum CliAction {
 }
 
 pub fn help_text() -> &'static str {
-    "Usage:\n  ratjson validate [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson fmt [--pretty [N]] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson get [--raw] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <path> <file|->\n  ratjson get [--raw] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] -p <ptr> [-p <ptr> ...] <file|->\n  ratjson stats [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson validate-jsonl [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson stream [--pointer <ptr>] [--raw] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson diff <file_a> <file_b>\n  ratjson bench [--iters N] [--mode validate|parse|fmt] <file>\n  ratjson --help | -h\n  ratjson --version | -V\n"
+    "Usage:\n  ratjson validate [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson fmt [--pretty [N]] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson get [--raw] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <path> <file|->\n  ratjson get [--raw] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] -p <ptr> [-p <ptr> ...] <file|->\n  ratjson query [--raw] [--count] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <jsonpath> <file|->\n  ratjson stats [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson validate-jsonl [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson stream [--pointer <ptr>] [--raw] [--no-duplicate-keys] [--max-depth N] [--max-nodes N] <file|->\n  ratjson diff <file_a> <file_b>\n  ratjson bench [--iters N] [--mode validate|parse|fmt] <file>\n  ratjson --help | -h\n  ratjson --version | -V\n"
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -365,6 +372,84 @@ fn parse_get(args: &[String]) -> Result<CliAction, String> {
     Ok(CliAction::Get {
         raw,
         path: query,
+        input: file,
+        opts,
+    })
+}
+
+fn parse_query(args: &[String]) -> Result<CliAction, String> {
+    let mut raw = false;
+    let mut count = false;
+    let mut pos1: Option<String> = None;
+    let mut pos2: Option<String> = None;
+    let mut opts = ParseOptions::default_options();
+    let mut positional_only = false;
+    let mut i: usize = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        if !positional_only {
+            let (flag, inline) = split_long_option(arg);
+            if flag == "-h" || flag == "--help" {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                return Ok(CliAction::Help);
+            }
+            if flag == "--raw" {
+                if inline.is_some() {
+                    return Err(String::from("option --raw does not accept a value"));
+                }
+                raw = true;
+                i += 1;
+                continue;
+            }
+            if flag == "--count" {
+                if inline.is_some() {
+                    return Err(String::from("option --count does not accept a value"));
+                }
+                count = true;
+                i += 1;
+                continue;
+            }
+            if try_parse_parse_opt(args, &mut i, flag, inline, &mut opts)? {
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                return Err(format!("unknown option for query: '{arg}'"));
+            }
+        }
+        if pos1.is_none() {
+            pos1 = Some(String::from(arg));
+        } else if pos2.is_none() {
+            pos2 = Some(String::from(arg));
+        } else {
+            return Err(format!("unexpected extra argument for query: '{arg}'"));
+        }
+        i += 1;
+    }
+    let expr = match pos1 {
+        Some(e) => e,
+        None => return Err(String::from("missing jsonpath expression for query")),
+    };
+    let file = match pos2 {
+        Some(f) => {
+            if f.is_empty() {
+                return Err(String::from("input path must not be empty"));
+            }
+            f
+        }
+        None => return Err(String::from("missing input path for query")),
+    };
+    Ok(CliAction::Query {
+        raw,
+        count,
+        expr,
         input: file,
         opts,
     })
@@ -668,6 +753,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         "validate" => parse_validate(&args[1..]),
         "fmt" => parse_fmt(&args[1..]),
         "get" => parse_get(&args[1..]),
+        "query" => parse_query(&args[1..]),
         "stats" => parse_stats(&args[1..]),
         "validate-jsonl" => parse_validate_jsonl(&args[1..]),
         "stream" => parse_stream(&args[1..]),

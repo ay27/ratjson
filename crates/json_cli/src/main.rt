@@ -309,6 +309,61 @@ fn run_get_many(
     }
 }
 
+fn run_query(
+    raw: bool,
+    count: bool,
+    expr: &str,
+    input: &str,
+    opts: ParseOptions,
+) -> Result<(), String> {
+    let data = read_input(input)?;
+    let slice = data.as_slice();
+    let tape = match json_core::parse_with_options(slice, opts) {
+        Ok(t) => t,
+        Err(err) => return Err(format_json_error(err)),
+    };
+    let matches = match json_core::query_jsonpath(slice, &tape, expr.as_bytes()) {
+        Ok(m) => m,
+        Err(err) => return Err(format_json_error(err)),
+    };
+    if count {
+        let line = format!("{}", matches.len());
+        return write_stdout_with_newline(line.as_bytes());
+    }
+    let m_slice = matches.as_slice();
+    let mut out_buf: Vec<u8> = Vec::new();
+    if !raw {
+        out_buf.push(b'[');
+    }
+    let mut i: usize = 0;
+    while i < m_slice.len() {
+        let item = extract_node_bytes(slice, &tape, m_slice[i], raw)?;
+        if raw {
+            out_buf.extend_from_slice(item.as_slice());
+            out_buf.push(b'\n');
+        } else {
+            if i > 0 {
+                out_buf.push(b',');
+            }
+            out_buf.extend_from_slice(item.as_slice());
+        }
+        i += 1;
+    }
+    if raw {
+        let mut out = std::io::stdout();
+        if let Err(e) = out.write_all(out_buf.as_slice()) {
+            return Err(format!("failed to write stdout: {e}"));
+        }
+        if let Err(e) = out.flush() {
+            return Err(format!("failed to flush stdout: {e}"));
+        }
+        Ok(())
+    } else {
+        out_buf.push(b']');
+        write_stdout_with_newline(out_buf.as_slice())
+    }
+}
+
 fn run_stats(input: &str, opts: ParseOptions) -> Result<(), String> {
     let data = read_input(input)?;
     let tape = match json_core::parse_with_options(data.as_slice(), opts) {
@@ -610,6 +665,13 @@ fn run(raw_args: &[String]) -> i32 {
             input,
             opts,
         } => run_get_many(raw, pointers.as_slice(), input.as_str(), opts),
+        CliAction::Query {
+            raw,
+            count,
+            expr,
+            input,
+            opts,
+        } => run_query(raw, count, expr.as_str(), input.as_str(), opts),
         CliAction::Stats { input, opts } => run_stats(input.as_str(), opts),
         CliAction::ValidateJsonl { input, opts } => run_validate_jsonl(input.as_str(), opts),
         CliAction::Stream {

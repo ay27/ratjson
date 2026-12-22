@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.json_core.specs use valid_nodes
+from Rattle.json_core.specs use all_lt, valid_nodes
 from Rattle.json_core.specs.Swar use all_satisfy, is_digit_byte, is_plain_str_byte, is_plain_unesc_byte, is_ws_byte
 from Rattle.json_core.specs.Utf8 use valid_utf8
 from Rattle.json_core.specs.Num use dec_val, dec_val_acc
@@ -19,6 +19,27 @@ from Rattle.json_core.crate.given use
     diff-format_diff_json-given,
     diff-push_json_escaped_string-given,
     diff-push_reversed-given,
+    jsonpath-count_array_elements-given,
+    jsonpath-eval_array_index_on_node-given,
+    jsonpath-eval_array_slice_on_node-given,
+    jsonpath-eval_desc_index_on_node-given,
+    jsonpath-eval_desc_key_on_node-given,
+    jsonpath-eval_desc_slice_on_node-given,
+    jsonpath-eval_desc_wildcard_on_node-given,
+    jsonpath-eval_object_key_on_node-given,
+    jsonpath-eval_segment-given,
+    jsonpath-eval_wildcard_array-given,
+    jsonpath-eval_wildcard_object-given,
+    jsonpath-find_closing_bracket-given,
+    jsonpath-find_single_colon-given,
+    jsonpath-merge_usize_runs-given,
+    jsonpath-mergesort_usize_pass-given,
+    jsonpath-parse_jsonpath-given,
+    jsonpath-parse_quoted_key-given,
+    jsonpath-parse_signed_usize-given,
+    jsonpath-query_jsonpath_with_cap-given,
+    jsonpath-scan_unquoted_name-given,
+    jsonpath-sort_and_dedup_indices-given,
     keys-cmp_bytes-given,
     keys-dedup_sorted_keys_last_wins-given,
     keys-extract_object_keys-given,
@@ -508,4 +529,171 @@ abbrev pub diff-format_diff_json {𝓁} : diff-format_diff_json-given {𝓁, _}
 diff-format_diff_json = record {
   loop-i = λ now. now.i ≤ now.n;
   loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub jsonpath-merge_usize_runs {𝓁} : jsonpath-merge_usize_runs-given {𝓁, _}
+jsonpath-merge_usize_runs = record {
+  loop-k = λ now.
+    (now.args.lo ≤ now.k)
+    × (now.k ≤ now.args.hi)
+    × (now.args.lo ≤ now.i)
+    × (now.i ≤ now.args.mid)
+    × (now.args.mid ≤ now.j)
+    × (now.j ≤ now.args.hi)
+    × (now.args.hi ≤ length now.args.src.now)
+    × (length now.dst.old ≡ length now.args.dst.old)
+    × (length now.args.dst.old ≡ length now.args.src.now)
+    × all_lt now.args.nlen now.dst.old;
+  loop-k-measure = λ now. now.args.hi - now.k;
+}
+
+abbrev pub jsonpath-mergesort_usize_pass {𝓁} : jsonpath-mergesort_usize_pass-given {𝓁, _}
+jsonpath-mergesort_usize_pass = record {
+  loop-lo = λ now.
+    (now.lo ≤ now.n)
+    × (1 ≤ now.args.width)
+    × (length now.xs.old ≡ now.n)
+    × (length now.scratch.old ≡ now.n)
+    × all_lt now.args.nlen now.xs.old
+    × all_lt now.args.nlen now.scratch.old;
+  loop-lo-measure = λ now. now.n - now.lo;
+  loop-cp = λ now.
+    (now.cp ≤ now.n)
+    × (length now.xs.old ≡ now.n)
+    × (length now.scratch.old ≡ now.n)
+    × all_lt now.args.nlen now.xs.old
+    × all_lt now.args.nlen now.scratch.old;
+  loop-cp-measure = λ now. now.n - now.cp;
+}
+
+abbrev pub jsonpath-sort_and_dedup_indices {𝓁} : jsonpath-sort_and_dedup_indices-given {𝓁, _}
+jsonpath-sort_and_dedup_indices = record {
+  loop-init_i = λ now.
+    (now.init_i ≤ now.n)
+    × (length now.scratch ≡ now.init_i)
+    × (length now.xs.old ≡ now.n)
+    × all_lt now.args.nlen now.xs.old
+    × all_lt now.args.nlen now.scratch;
+  loop-init_i-measure = λ now. now.n - now.init_i;
+  loop-width = λ now.
+    (1 ≤ now.width)
+    × (length now.xs.old ≡ now.n)
+    × (length now.scratch ≡ now.n)
+    × all_lt now.args.nlen now.xs.old
+    × all_lt now.args.nlen now.scratch;
+  loop-width-measure = λ now. now.n - now.width;
+  loop-di = λ now.
+    (now.di ≤ now.n)
+    × (length now.xs.old ≡ now.n)
+    × all_lt now.args.nlen now.xs.old
+    × all_lt now.args.nlen now.out;
+  loop-di-measure = λ now. now.n - now.di;
+}
+
+abbrev pub jsonpath-scan_unquoted_name {𝓁} : jsonpath-scan_unquoted_name-given {𝓁, _}
+jsonpath-scan_unquoted_name = record {
+  loop-p = λ now. (now.args.start ≤ now.p) × (now.p ≤ now.elen);
+  loop-p-measure = λ now. now.elen - now.p;
+}
+
+abbrev pub jsonpath-parse_quoted_key {𝓁} : jsonpath-parse_quoted_key-given {𝓁, _}
+jsonpath-parse_quoted_key = record {
+  loop-p = λ now. (now.args.start < now.p) × (now.p ≤ now.elen);
+  loop-p-measure = λ now. now.elen - now.p;
+}
+
+abbrev pub jsonpath-parse_signed_usize {𝓁} : jsonpath-parse_signed_usize-given {𝓁, _}
+jsonpath-parse_signed_usize = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub jsonpath-find_closing_bracket {𝓁} : jsonpath-find_closing_bracket-given {𝓁, _}
+jsonpath-find_closing_bracket = record {
+  loop-q = λ now. (now.args.start ≤ now.q) × (now.q ≤ now.elen);
+  loop-q-measure = λ now. now.elen - now.q;
+}
+
+abbrev pub jsonpath-find_single_colon {𝓁} : jsonpath-find_single_colon-given {𝓁, _}
+jsonpath-find_single_colon = record {
+  loop-i = λ now. (now.i ≤ now.len) × (now.found ≤ now.len);
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub jsonpath-parse_jsonpath {𝓁} : jsonpath-parse_jsonpath-given {𝓁, _}
+jsonpath-parse_jsonpath = record {
+  loop-p = λ now. now.p ≤ now.elen;
+  loop-p-measure = λ now. now.elen - now.p;
+}
+
+abbrev pub jsonpath-count_array_elements {𝓁} : jsonpath-count_array_elements-given {𝓁, _}
+jsonpath-count_array_elements = record {
+  loop-child = λ now. (now.end_idx ≤ now.nlen) × (now.count ≤ now.child);
+  loop-child-measure = λ now. now.end_idx - now.child;
+}
+
+abbrev pub jsonpath-eval_object_key_on_node {𝓁} : jsonpath-eval_object_key_on_node-given {𝓁, _}
+jsonpath-eval_object_key_on_node = record {
+  loop-child = λ now. (now.end_idx ≤ now.nlen) × all_lt now.nlen now.next.old;
+  loop-child-measure = λ now. now.end_idx - now.child;
+}
+
+abbrev pub jsonpath-eval_wildcard_array {𝓁} : jsonpath-eval_wildcard_array-given {𝓁, _}
+jsonpath-eval_wildcard_array = record {
+  loop-child = λ now. (now.end_idx ≤ now.nlen) × all_lt now.nlen now.next.old;
+  loop-child-measure = λ now. now.end_idx - now.child;
+}
+
+abbrev pub jsonpath-eval_wildcard_object {𝓁} : jsonpath-eval_wildcard_object-given {𝓁, _}
+jsonpath-eval_wildcard_object = record {
+  loop-child = λ now. (now.end_idx ≤ now.nlen) × all_lt now.nlen now.next.old;
+  loop-child-measure = λ now. now.end_idx - now.child;
+}
+
+abbrev pub jsonpath-eval_array_index_on_node {𝓁} : jsonpath-eval_array_index_on_node-given {𝓁, _}
+jsonpath-eval_array_index_on_node = record {
+  loop-child = λ now. (now.end_idx ≤ now.nlen) × (now.elem_i ≤ now.child) × all_lt now.nlen now.next.old;
+  loop-child-measure = λ now. now.end_idx - now.child;
+}
+
+abbrev pub jsonpath-eval_array_slice_on_node {𝓁} : jsonpath-eval_array_slice_on_node-given {𝓁, _}
+jsonpath-eval_array_slice_on_node = record {
+  loop-child = λ now. (now.end_idx ≤ now.nlen) × (now.elem_i ≤ now.child) × all_lt now.nlen now.next.old;
+  loop-child-measure = λ now. now.end_idx - now.child;
+}
+
+abbrev pub jsonpath-eval_desc_key_on_node {𝓁} : jsonpath-eval_desc_key_on_node-given {𝓁, _}
+jsonpath-eval_desc_key_on_node = record {
+  loop-idx = λ now. (now.end_idx ≤ now.nlen) × all_lt now.nlen now.next.old;
+  loop-idx-measure = λ now. now.end_idx - now.idx;
+}
+
+abbrev pub jsonpath-eval_desc_wildcard_on_node {𝓁} : jsonpath-eval_desc_wildcard_on_node-given {𝓁, _}
+jsonpath-eval_desc_wildcard_on_node = record {
+  loop-idx = λ now. (now.end_idx ≤ now.nlen) × all_lt now.nlen now.next.old;
+  loop-idx-measure = λ now. now.end_idx - now.idx;
+}
+
+abbrev pub jsonpath-eval_desc_index_on_node {𝓁} : jsonpath-eval_desc_index_on_node-given {𝓁, _}
+jsonpath-eval_desc_index_on_node = record {
+  loop-idx = λ now. (now.end_idx ≤ now.nlen) × all_lt now.nlen now.next.old;
+  loop-idx-measure = λ now. now.end_idx - now.idx;
+}
+
+abbrev pub jsonpath-eval_desc_slice_on_node {𝓁} : jsonpath-eval_desc_slice_on_node-given {𝓁, _}
+jsonpath-eval_desc_slice_on_node = record {
+  loop-idx = λ now. (now.end_idx ≤ now.nlen) × all_lt now.nlen now.next.old;
+  loop-idx-measure = λ now. now.end_idx - now.idx;
+}
+
+abbrev pub jsonpath-eval_segment {𝓁} : jsonpath-eval_segment-given {𝓁, _}
+jsonpath-eval_segment = record {
+  loop-ci = λ now. (now.ci ≤ now.clen) × all_lt now.nlen now.next;
+  loop-ci-measure = λ now. now.clen - now.ci;
+}
+
+abbrev pub jsonpath-query_jsonpath_with_cap {𝓁} : jsonpath-query_jsonpath_with_cap-given {𝓁, _}
+jsonpath-query_jsonpath_with_cap = record {
+  loop-si = λ now. (now.si ≤ now.slen) × all_lt now.nlen now.cur;
+  loop-si-measure = λ now. now.slen - now.si;
 }

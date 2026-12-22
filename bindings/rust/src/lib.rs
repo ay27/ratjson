@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
-pub const VERSION: u32 = 0x000300;
+pub const VERSION: u32 = 0x000400;
 
 pub const TAG_NULL: u8 = 0;
 pub const TAG_FALSE: u8 = 1;
@@ -42,6 +42,7 @@ pub const ERR_INVALID_POINTER: u32 = 12;
 pub const ERR_NULL_POINTER: u32 = 13;
 pub const ERR_NOT_FOUND: u32 = 14;
 pub const ERR_DUPLICATE_KEY: u32 = 15;
+pub const ERR_INVALID_JSONPATH: u32 = 16;
 
 pub const OPT_REJECT_DUPLICATE_KEYS: u32 = 1;
 
@@ -164,6 +165,7 @@ pub fn error_message(code: u32) -> &'static str {
         ERR_NULL_POINTER => "null pointer with non-zero length",
         ERR_NOT_FOUND => "JSON pointer target not found",
         ERR_DUPLICATE_KEY => "duplicate key in object",
+        ERR_INVALID_JSONPATH => "invalid JSONPath expression",
         _ => "unknown error",
     }
 }
@@ -226,6 +228,16 @@ type FnDiff = unsafe extern "C" fn(
 ) -> u32;
 type FnParseI64 = unsafe extern "C" fn(*const u8, usize, *mut i64) -> u32;
 type FnParseF64 = unsafe extern "C" fn(*const u8, usize, *mut f64) -> u32;
+type FnQueryJsonpath = unsafe extern "C" fn(
+    *const RatJsonDoc,
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    *mut usize,
+    usize,
+    *mut usize,
+) -> u32;
 
 struct DlHandle(*mut c_void);
 
@@ -263,6 +275,7 @@ struct LibInner {
     diff: FnDiff,
     parse_i64: FnParseI64,
     parse_f64: FnParseF64,
+    query_jsonpath: FnQueryJsonpath,
 }
 
 // SAFETY: `LibInner` owns an immutable dynamic library handle and function pointers
@@ -372,6 +385,7 @@ impl Library {
                 diff: load_symbol(handle.0, c"ratjson_diff")?,
                 parse_i64: load_symbol(handle.0, c"ratjson_parse_i64")?,
                 parse_f64: load_symbol(handle.0, c"ratjson_parse_f64")?,
+                query_jsonpath: load_symbol(handle.0, c"ratjson_query_jsonpath")?,
                 _handle: handle,
             }
         };
@@ -413,7 +427,7 @@ impl Library {
         )))
     }
 
-    /// Return the packed ABI version (`0x000300`).
+    /// Return the packed ABI version (`0x000400`).
     pub fn version(&self) -> u32 {
         // SAFETY: `ratjson_version` takes no arguments and has no preconditions.
         unsafe { (self.inner.version)() }
@@ -727,6 +741,74 @@ impl<'a> Document<'a> {
             }
         }
         Ok(results)
+    }
+
+    /// Query a JSONPath expression and return all matching nodes in document order.
+    pub fn jsonpath(&self, expr: &str) -> Result<Vec<NodeRef<'_, 'a>>, RatJsonError> {
+        self.jsonpath_bytes(expr.as_bytes())
+    }
+
+    /// Query a JSONPath expression given as raw UTF-8 bytes.
+    pub fn jsonpath_bytes(&self, expr: &[u8]) -> Result<Vec<NodeRef<'_, 'a>>, RatJsonError> {
+        let (data_ptr, data_len) = ptr_len(self.data);
+        let (expr_ptr, expr_len) = ptr_len(expr);
+        let mut stack_buf = [0usize; 64];
+        let mut out_count: usize = 0;
+        // SAFETY: `self.doc` is live; `data`, `expr`, `stack_buf`, and `out_count`
+        // all match their lengths and remain alive for the duration of the call.
+        let code = unsafe {
+            (self.lib.query_jsonpath)(
+                self.doc.as_ptr(),
+                data_ptr,
+                data_len,
+                expr_ptr,
+                expr_len,
+                stack_buf.as_mut_ptr(),
+                stack_buf.len(),
+                &mut out_count,
+            )
+        };
+        if code != ERR_OK {
+            return Err(RatJsonError::from_code(code, 0));
+        }
+        if out_count <= stack_buf.len() {
+            return self.indices_to_nodes(&stack_buf[..out_count]);
+        }
+        let cap = out_count;
+        let mut heap_buf = vec![0usize; cap];
+        let mut retry_count: usize = 0;
+        // SAFETY: `self.doc` is live; `data`, `expr`, `heap_buf`, and `retry_count`
+        // all match their lengths and remain alive for the duration of the call.
+        let retry_code = unsafe {
+            (self.lib.query_jsonpath)(
+                self.doc.as_ptr(),
+                data_ptr,
+                data_len,
+                expr_ptr,
+                expr_len,
+                heap_buf.as_mut_ptr(),
+                cap,
+                &mut retry_count,
+            )
+        };
+        if retry_code != ERR_OK {
+            return Err(RatJsonError::from_code(retry_code, 0));
+        }
+        if retry_count > cap {
+            return Err(RatJsonError::from_code(ERR_NODE_LIMIT, 0));
+        }
+        self.indices_to_nodes(&heap_buf[..retry_count])
+    }
+
+    fn indices_to_nodes(&self, indices: &[usize]) -> Result<Vec<NodeRef<'_, 'a>>, RatJsonError> {
+        let mut nodes = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            if idx >= self.node_count {
+                return Err(RatJsonError::from_code(ERR_NOT_FOUND, idx));
+            }
+            nodes.push(NodeRef { doc: self, idx });
+        }
+        Ok(nodes)
     }
 
     /// Format the subtree at `node_idx` (`indent == 0` for compact JSON).

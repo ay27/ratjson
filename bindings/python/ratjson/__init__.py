@@ -41,6 +41,7 @@ __all__ = [
     "ERR_NULL_POINTER",
     "ERR_NOT_FOUND",
     "ERR_DUPLICATE_KEY",
+    "ERR_INVALID_JSONPATH",
     "OPT_REJECT_DUPLICATE_KEYS",
     "DIFF_ADDED",
     "DIFF_REMOVED",
@@ -56,11 +57,12 @@ __all__ = [
     "loads",
     "fmt",
     "diff",
+    "jsonpath",
     "parse_i64",
     "parse_f64",
 ]
 
-VERSION = 0x000300
+VERSION = 0x000400
 
 TAG_NULL = 0
 TAG_FALSE = 1
@@ -92,6 +94,7 @@ ERR_INVALID_POINTER = 12
 ERR_NULL_POINTER = 13
 ERR_NOT_FOUND = 14
 ERR_DUPLICATE_KEY = 15
+ERR_INVALID_JSONPATH = 16
 
 OPT_REJECT_DUPLICATE_KEYS = 1
 
@@ -116,6 +119,7 @@ _ERROR_MESSAGES = {
     ERR_NULL_POINTER: "null pointer with non-zero length",
     ERR_NOT_FOUND: "JSON pointer target not found",
     ERR_DUPLICATE_KEY: "duplicate key in object",
+    ERR_INVALID_JSONPATH: "invalid JSONPath expression",
 }
 
 _FRAME_ARRAY = 0
@@ -310,6 +314,18 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_double),
     ]
     lib.ratjson_parse_f64.restype = c_uint32
+
+    lib.ratjson_query_jsonpath.argtypes = [
+        c_void_p,
+        c_void_p,
+        c_size_t,
+        c_void_p,
+        c_size_t,
+        ctypes.POINTER(c_size_t),
+        c_size_t,
+        ctypes.POINTER(c_size_t),
+    ]
+    lib.ratjson_query_jsonpath.restype = c_uint32
 
     return lib
 
@@ -556,6 +572,52 @@ class Document:
             return self._data[start:end]
         return self.fmt(idx, indent=0)
 
+    def jsonpath_indices(self, expr: str | bytes | bytearray) -> list[int]:
+        """Query a JSONPath expression and return matching tape node indices."""
+        doc = self._require_open()
+        expr_bytes = _to_bytes(expr)
+        data_arg, data_len = _buf_arg(self._data)
+        e_arg, e_len = _buf_arg(expr_bytes)
+        cap = 64
+        out_buf = (ctypes.c_size_t * cap)()
+        out_count = ctypes.c_size_t(0)
+        err = int(
+            self._lib.ratjson_query_jsonpath(
+                doc, data_arg, data_len, e_arg, e_len, out_buf, cap, ctypes.byref(out_count)
+            )
+        )
+        if err != ERR_OK:
+            raise RatJsonError(err, 0)
+        count = int(out_count.value)
+        if count == 0:
+            return []
+        if count > cap:
+            cap = count
+            out_buf = (ctypes.c_size_t * cap)()
+            out_count = ctypes.c_size_t(0)
+            err = int(
+                self._lib.ratjson_query_jsonpath(
+                    doc, data_arg, data_len, e_arg, e_len, out_buf, cap, ctypes.byref(out_count)
+                )
+            )
+            if err != ERR_OK:
+                raise RatJsonError(err, 0)
+            count = int(out_count.value)
+            if count > cap:
+                raise RatJsonError(ERR_NODE_LIMIT, 0, "JSONPath result count exceeded buffer")
+        node_count = self._node_count
+        indices: list[int] = []
+        for i in range(count):
+            idx = int(out_buf[i])
+            if idx >= node_count:
+                raise IndexError(f"node index {idx} out of range (node_count={node_count})")
+            indices.append(idx)
+        return indices
+
+    def jsonpath(self, expr: str | bytes | bytearray) -> list[Any]:
+        """Query a JSONPath expression and materialize all matched subtrees."""
+        return [self.to_python(idx) for idx in self.jsonpath_indices(expr)]
+
     def fmt(self, node_idx: int = 0, indent: int = 0) -> bytes:
         """Format the subtree rooted at node_idx (indent=0 produces compact JSON)."""
         doc = self._require_open()
@@ -694,7 +756,7 @@ class Document:
 
 
 def version(lib_path: str | os.PathLike[str] | None = None) -> int:
-    """Return the packed ABI version (0x00MMmm / 0x000300)."""
+    """Return the packed ABI version (0x00MMmm / 0x000400)."""
     return int(_get_lib(lib_path).ratjson_version())
 
 
@@ -858,6 +920,26 @@ def diff(
     if is_equal.value:
         return []
     return json.loads(payload.decode("utf-8"))
+
+
+def jsonpath(
+    data: bytes | bytearray | str,
+    expr: str | bytes | bytearray,
+    lib_path: str | os.PathLike[str] | None = None,
+    *,
+    max_depth: int = 0,
+    max_nodes: int = 0,
+    reject_duplicate_keys: bool = False,
+) -> list[Any]:
+    """Parse JSON and evaluate a JSONPath expression, returning matched values."""
+    with parse(
+        data,
+        lib_path=lib_path,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        reject_duplicate_keys=reject_duplicate_keys,
+    ) as doc:
+        return doc.jsonpath(expr)
 
 
 def parse_i64(

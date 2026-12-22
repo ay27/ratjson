@@ -1,8 +1,10 @@
 //! Unit tests for RFC 8259 validation, parsing, UTF-8/surrogates, SWAR, queries, and formatting.
 
+use crate::jsonpath::query_jsonpath_with_cap;
 use crate::types::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, DIFF_ADDED, DIFF_CHANGED, DIFF_REMOVED, DiffEntry,
-    ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_DUPLICATE_KEY, ERR_INVALID_ESCAPE, ERR_INVALID_LITERAL,
+    ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_DUPLICATE_KEY, ERR_INVALID_ESCAPE,
+    ERR_INVALID_JSONPATH, ERR_INVALID_LITERAL,
     ERR_INVALID_NUMBER, ERR_INVALID_POINTER, ERR_INVALID_SURROGATE, ERR_INVALID_UTF8,
     ERR_NODE_LIMIT, ERR_NOT_FOUND, ERR_TRAILING_DATA, ERR_UNEXPECTED_BYTE, ERR_UNEXPECTED_EOF,
     FLAG_HAS_ESCAPE, FLAG_IS_FLOAT, OPT_REJECT_DUPLICATE_KEYS, ParseLimits, ParseOptions,
@@ -12,7 +14,7 @@ use crate::types::{
 use crate::{
     diff_tapes, error_message, format_compact, format_diff_json, format_node_compact,
     format_pretty, parse, parse_f64, parse_i64, parse_u64, parse_with_limits, parse_with_options,
-    query_many, query_path, query_pointer, tape_stats, unescape_string, validate,
+    query_jsonpath, query_many, query_path, query_pointer, tape_stats, unescape_string, validate,
     validate_jsonl_line, validate_with_limits, validate_with_options,
 };
 
@@ -1076,4 +1078,329 @@ fn diff_tapes_nested_mutations_and_escaping() {
         esc_json.as_slice(),
         b"[{\"op\":\"replace\",\"path\":\"/a~1b~0c\"},{\"op\":\"replace\",\"path\":\"/q\\\"\\\\\\n\\u0000\"}]"
     ));
+}
+
+fn format_matches_array(input: &[u8], tape: &Tape, indices: &[usize]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(b'[');
+    let mut i: usize = 0;
+    while i < indices.len() {
+        assert!(indices[i] < tape.nodes.len());
+        if i > 0 {
+            out.push(b',');
+        }
+        let item = format_node_compact(input, tape, indices[i]);
+        out.extend_from_slice(item.as_slice());
+        i += 1;
+    }
+    out.push(b']');
+    out
+}
+
+fn assert_jp(input: &[u8], tape: &Tape, expr: &[u8], expected_json: &[u8]) {
+    match query_jsonpath(input, tape, expr) {
+        Ok(indices) => {
+            let actual = format_matches_array(input, tape, indices.as_slice());
+            assert!(eq_slice(actual.as_slice(), expected_json));
+        }
+        Err(_) => panic!(),
+    }
+}
+
+fn assert_jp_err(input: &[u8], tape: &Tape, expr: &[u8], expected_code: u32) {
+    match query_jsonpath(input, tape, expr) {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == expected_code),
+    }
+}
+
+#[test]
+fn jsonpath_error_const_root_empty_tape_and_basic_keys() {
+    assert!(ERR_INVALID_JSONPATH == 16);
+    assert!(eq_slice(
+        error_message(ERR_INVALID_JSONPATH).as_bytes(),
+        b"invalid JSONPath expression"
+    ));
+
+    // Empty tape: valid expressions yield Ok([]), malformed expressions yield ERR_INVALID_JSONPATH
+    let empty_tape = Tape {
+        nodes: Vec::new(),
+        max_depth: 0,
+    };
+    match query_jsonpath(b"", &empty_tape, b"$") {
+        Ok(v) => assert!(v.is_empty()),
+        Err(_) => panic!(),
+    }
+    match query_jsonpath(b"", &empty_tape, b"$.a[*].b") {
+        Ok(v) => assert!(v.is_empty()),
+        Err(_) => panic!(),
+    }
+    assert_jp_err(b"", &empty_tape, b"", ERR_INVALID_JSONPATH);
+    assert_jp_err(b"", &empty_tape, b"$.", ERR_INVALID_JSONPATH);
+    assert_jp_err(b"", &empty_tape, b"$['unclosed", ERR_INVALID_JSONPATH);
+
+    // Scalar root
+    let scalar_src = b"42";
+    let scalar_tape = must_parse(scalar_src);
+    assert_jp(scalar_src, &scalar_tape, b"$", b"[42]");
+    assert_jp(scalar_src, &scalar_tape, b"$.a", b"[]");
+    assert_jp(scalar_src, &scalar_tape, b"$.*", b"[]");
+    assert_jp(scalar_src, &scalar_tape, b"$[*]", b"[]");
+    assert_jp(scalar_src, &scalar_tape, b"$[0]", b"[]");
+    assert_jp(scalar_src, &scalar_tape, b"$[:]", b"[]");
+    assert_jp(scalar_src, &scalar_tape, b"$..a", b"[]");
+    assert_jp(scalar_src, &scalar_tape, b"$..*", b"[]");
+
+    // Basic root, nested .key, identifier chars (_ - $ digits UTF-8), .* and [*]
+    let mut src_buf: Vec<u8> = Vec::new();
+    src_buf.extend_from_slice(
+        b"{\"a\":{\"b_1\":{\"c-2\":10,\"$id\":20,\"0\":30}},\"arr\":[1,2,3],\"",
+    );
+    // UTF-8 key "日" = E6 97 A5
+    src_buf.push(0xE6);
+    src_buf.push(0x97);
+    src_buf.push(0xA5);
+    src_buf.extend_from_slice(b"\":\"sun\"}");
+    let src = src_buf.as_slice();
+    let tape = must_parse(src);
+
+    match query_jsonpath(src, &tape, b"$") {
+        Ok(v) => {
+            assert!(v.len() == 1);
+            assert!(v[0] == 0);
+        }
+        Err(_) => panic!(),
+    }
+    assert_jp(src, &tape, b"$.a.b_1.c-2", b"[10]");
+    assert_jp(src, &tape, b"$.a.b_1.$id", b"[20]");
+    assert_jp(src, &tape, b"$.a.b_1.0", b"[30]");
+    assert_jp(src, &tape, b"$.arr.0", b"[]"); // .0 is key, not array index
+    assert_jp(src, &tape, b"$.missing.x", b"[]");
+    assert_jp(src, &tape, b"$.a.b_1.*", b"[10,20,30]");
+    assert_jp(src, &tape, b"$.a.b_1[*]", b"[10,20,30]");
+    assert_jp(src, &tape, b"$.arr.*", b"[1,2,3]");
+    assert_jp(src, &tape, b"$.arr[*]", b"[1,2,3]");
+
+    // UTF-8 unquoted key query
+    let mut utf8_q: Vec<u8> = Vec::new();
+    utf8_q.extend_from_slice(b"$.");
+    utf8_q.push(0xE6);
+    utf8_q.push(0x97);
+    utf8_q.push(0xA5);
+    assert_jp(src, &tape, utf8_q.as_slice(), b"[\"sun\"]");
+}
+
+#[test]
+fn jsonpath_quoted_keys_escapes_and_surrogates() {
+    let mut src_buf: Vec<u8> = Vec::new();
+    src_buf.extend_from_slice(
+        b"{\"a.b\":1,\"a'b\":2,\"a\\\"b\":3,\"a\\\\b\":4,\"line\\n\\r\\t\\b\\f/\":5,\"\\u0061\":6,\"\":7,\"",
+    );
+    // Literal UTF-8 emoji U+1F600 = F0 9F 98 80
+    src_buf.push(0xF0);
+    src_buf.push(0x9F);
+    src_buf.push(0x98);
+    src_buf.push(0x80);
+    src_buf.extend_from_slice(b"\":8,\"\\uD83D\\uDE01\":9}");
+    let src = src_buf.as_slice();
+    let tape = must_parse(src);
+
+    assert_jp(src, &tape, b"$['a.b']", b"[1]");
+    assert_jp(src, &tape, b"$[\"a.b\"]", b"[1]");
+    assert_jp(src, &tape, b"$[\"a'b\"]", b"[2]");
+    assert_jp(src, &tape, b"$['a\\'b']", b"[2]");
+    assert_jp(src, &tape, b"$['a\"b']", b"[3]");
+    assert_jp(src, &tape, b"$[\"a\\\"b\"]", b"[3]");
+    assert_jp(src, &tape, b"$['a\\\\b']", b"[4]");
+    assert_jp(src, &tape, b"$['line\\n\\r\\t\\b\\f\\/']", b"[5]");
+    assert_jp(src, &tape, b"$[\"\\u0061\"]", b"[6]");
+    assert_jp(src, &tape, b"$.a", b"[6]");
+    assert_jp(src, &tape, b"$['']", b"[7]");
+    assert_jp(src, &tape, b"$[\"\"]", b"[7]");
+    // Escaped surrogate pair in JSONPath matches literal 4-byte UTF-8 key in JSON
+    assert_jp(src, &tape, b"$['\\uD83D\\uDE00']", b"[8]");
+    // Literal 4-byte UTF-8 emoji in JSONPath matches escaped surrogate pair in JSON
+    let mut lit_emoji_q: Vec<u8> = Vec::new();
+    lit_emoji_q.extend_from_slice(b"$['");
+    lit_emoji_q.push(0xF0);
+    lit_emoji_q.push(0x9F);
+    lit_emoji_q.push(0x98);
+    lit_emoji_q.push(0x81);
+    lit_emoji_q.extend_from_slice(b"']");
+    assert_jp(src, &tape, lit_emoji_q.as_slice(), b"[9]");
+    assert_jp(src, &tape, b"$[\"\\uD83D\\uDE01\"]", b"[9]");
+}
+
+#[test]
+fn jsonpath_indices_and_slices() {
+    let src = b"{\"nums\":[10,20,30,40,50],\"empty\":[],\"obj\":{\"k\":1}}";
+    let tape = must_parse(src);
+
+    // Positive, negative, and out-of-range indices
+    assert_jp(src, &tape, b"$.nums[0]", b"[10]");
+    assert_jp(src, &tape, b"$.nums[2]", b"[30]");
+    assert_jp(src, &tape, b"$.nums[4]", b"[50]");
+    assert_jp(src, &tape, b"$.nums[5]", b"[]");
+    assert_jp(src, &tape, b"$.nums[999]", b"[]");
+    assert_jp(src, &tape, b"$.nums[-1]", b"[50]");
+    assert_jp(src, &tape, b"$.nums[-5]", b"[10]");
+    assert_jp(src, &tape, b"$.nums[-6]", b"[]");
+    assert_jp(src, &tape, b"$.empty[0]", b"[]");
+    assert_jp(src, &tape, b"$.empty[-1]", b"[]");
+    assert_jp(src, &tape, b"$.obj[0]", b"[]");
+
+    // Slices (RFC 9535 / Python step-1 clamping)
+    assert_jp(src, &tape, b"$.nums[0:2]", b"[10,20]");
+    assert_jp(src, &tape, b"$.nums[0:3]", b"[10,20,30]");
+    assert_jp(src, &tape, b"$.nums[:2]", b"[10,20]");
+    assert_jp(src, &tape, b"$.nums[2:]", b"[30,40,50]");
+    assert_jp(src, &tape, b"$.nums[-2:]", b"[40,50]");
+    assert_jp(src, &tape, b"$.nums[:-1]", b"[10,20,30,40]");
+    assert_jp(src, &tape, b"$.nums[-4:-1]", b"[20,30,40]");
+    assert_jp(src, &tape, b"$.nums[:]", b"[10,20,30,40,50]");
+    assert_jp(src, &tape, b"$.nums[-100:2]", b"[10,20]");
+    assert_jp(src, &tape, b"$.nums[3:100]", b"[40,50]");
+    assert_jp(src, &tape, b"$.nums[3:1]", b"[]");
+    assert_jp(src, &tape, b"$.nums[10:20]", b"[]");
+    assert_jp(src, &tape, b"$.nums[-10:-6]", b"[]");
+    assert_jp(src, &tape, b"$.empty[:]", b"[]");
+    assert_jp(src, &tape, b"$.obj[:]", b"[]");
+}
+
+#[test]
+fn jsonpath_recursive_descent_dedup_and_document_order() {
+    let src = b"{\"a\":{\"a\":{\"b\":1,\"k.1\":\"inner\"},\"b\":2,\"k.1\":\"mid\"},\"b\":3,\"arr\":[{\"b\":4},[5,6]]}";
+    let tape = must_parse(src);
+
+    // ..name, ..['k'], ..["k"]
+    assert_jp(src, &tape, b"$..b", b"[1,2,3,4]");
+    assert_jp(src, &tape, b"$..['k.1']", b"[\"inner\",\"mid\"]");
+    assert_jp(src, &tape, b"$..[\"k.1\"]", b"[\"inner\",\"mid\"]");
+
+    // ..a..b must deduplicate overlapping ancestor matches in exact document order
+    assert_jp(src, &tape, b"$..a..b", b"[1,2]");
+
+    // ..a.b: outer `a`'s direct `b` (2) is visited before inner `a`'s direct `b` (1),
+    // so sort+dedup restores strict document order [1, 2]
+    assert_jp(src, &tape, b"$..a.b", b"[1,2]");
+
+    // ..a..a on triple-nested `a`
+    let nested_a = b"{\"a\":{\"a\":{\"a\":1}}}";
+    let nested_a_tape = must_parse(nested_a);
+    assert_jp(nested_a, &nested_a_tape, b"$..a..a", b"[{\"a\":1},1]");
+
+    // ..* and ..[*] in exact document order
+    let small = b"{\"a\":[1,{\"b\":2}],\"c\":3}";
+    let small_tape = must_parse(small);
+    assert_jp(small, &small_tape, b"$..*", b"[[1,{\"b\":2}],1,{\"b\":2},2,3]");
+    assert_jp(small, &small_tape, b"$..[*]", b"[[1,{\"b\":2}],1,{\"b\":2},2,3]");
+    assert_jp(small, &small_tape, b"$..*..*", b"[1,{\"b\":2},2]");
+
+    // ..[-1] emits outer array's last element before inner arrays' last elements,
+    // verifying sort+dedup restores strict document order
+    let nested_arr = b"[[10,[20]],30]";
+    let nested_arr_tape = must_parse(nested_arr);
+    assert_jp(nested_arr, &nested_arr_tape, b"$..[-1]", b"[[20],20,30]");
+    assert_jp(nested_arr, &nested_arr_tape, b"$..[0]", b"[[10,[20]],10,20]");
+}
+
+#[test]
+fn jsonpath_malformed_expressions_and_node_limit() {
+    let src = b"{\"a\":[1,2,3,4]}";
+    let tape = must_parse(src);
+
+    // Malformed expressions must all return ERR_INVALID_JSONPATH
+    assert_jp_err(src, &tape, b"", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"a", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$.", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$..", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$...a", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$.[0]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[?(@.x)]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[1:2:3]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[::]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$['unclosed", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[\"unclosed]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$['a'", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$['a'x]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$['\\x20']", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$['\\u123']", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$['\\uD800']", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$['\\uDC00']", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$['\\uD800\\u0041']", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$['a\x01b']", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$['a\nb']", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[+1]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[-]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[-:2]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[0:-]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[0,1]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[*x]", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$.*x", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$.a ", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$ a", ERR_INVALID_JSONPATH);
+    assert_jp_err(src, &tape, b"$[0]x", ERR_INVALID_JSONPATH);
+    let bad_utf8_name: [u8; 3] = [b'$', b'.', 0xFF];
+    assert_jp_err(src, &tape, &bad_utf8_name, ERR_INVALID_JSONPATH);
+    let bad_utf8_quoted: [u8; 6] = [b'$', b'[', b'\'', 0xFF, b'\'', b']'];
+    assert_jp_err(src, &tape, &bad_utf8_quoted, ERR_INVALID_JSONPATH);
+
+    // Node cap enforcement returns ERR_NODE_LIMIT
+    match query_jsonpath_with_cap(src, &tape, b"$.a[*]", 2) {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_NODE_LIMIT),
+    }
+    match query_jsonpath_with_cap(src, &tape, b"$", 0) {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == ERR_NODE_LIMIT),
+    }
+    match query_jsonpath_with_cap(src, &tape, b"$.a[*]", 4) {
+        Ok(v) => assert!(v.len() == 4),
+        Err(_) => panic!(),
+    }
+}
+
+#[test]
+fn jsonpath_twitter_like_nested_arrays() {
+    let src = b"{\"statuses\":[{\"id\":101,\"user\":{\"screen_name\":\"alice\"},\"entities\":{\"hashtags\":[{\"text\":\"rust\"},{\"text\":\"json\"}]}},{\"id\":102,\"user\":{\"screen_name\":\"bob\"},\"entities\":{\"hashtags\":[]}},{\"id\":103,\"user\":{\"screen_name\":\"carol\"},\"entities\":{\"hashtags\":[{\"text\":\"rattle\"}]}}],\"search_metadata\":{\"count\":3}}";
+    let tape = must_parse(src);
+
+    assert_jp(
+        src,
+        &tape,
+        b"$.statuses[*].user.screen_name",
+        b"[\"alice\",\"bob\",\"carol\"]",
+    );
+    assert_jp(
+        src,
+        &tape,
+        b"$.statuses[0:2].id",
+        b"[101,102]",
+    );
+    assert_jp(
+        src,
+        &tape,
+        b"$.statuses[-1].user['screen_name']",
+        b"[\"carol\"]",
+    );
+    assert_jp(
+        src,
+        &tape,
+        b"$.statuses[*].entities.hashtags[*].text",
+        b"[\"rust\",\"json\",\"rattle\"]",
+    );
+    assert_jp(
+        src,
+        &tape,
+        b"$..screen_name",
+        b"[\"alice\",\"bob\",\"carol\"]",
+    );
+    assert_jp(
+        src,
+        &tape,
+        b"$..hashtags[-1].text",
+        b"[\"json\",\"rattle\"]",
+    );
 }

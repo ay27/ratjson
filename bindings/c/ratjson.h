@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /** Packed library version: 0x00MMmm (major.minor). */
-#define RATJSON_VERSION 0x000300u
+#define RATJSON_VERSION 0x000400u
 
 /** Tape node tag constants. */
 #define RATJSON_TAG_NULL         0u
@@ -44,6 +44,7 @@ extern "C" {
 #define RATJSON_ERR_NULL_POINTER      13u
 #define RATJSON_ERR_NOT_FOUND         14u
 #define RATJSON_ERR_DUPLICATE_KEY     15u
+#define RATJSON_ERR_INVALID_JSONPATH  16u
 
 /** Option flag constants for `ratjson_*_with_options`. */
 #define RATJSON_OPT_REJECT_DUPLICATE_KEYS 1u
@@ -79,7 +80,7 @@ typedef struct RatJsonDoc RatJsonDoc;
 /** Opaque handle owning a heap-allocated byte buffer returned by the library. */
 typedef struct RatJsonBuf RatJsonBuf;
 
-/** Returns `RATJSON_VERSION` (0x000300). */
+/** Returns `RATJSON_VERSION` (0x000400). */
 uint32_t ratjson_version(void);
 
 /**
@@ -262,6 +263,30 @@ uint32_t ratjson_parse_i64(const uint8_t *raw, size_t raw_len, int64_t *out_val)
  * `RATJSON_ERR_NULL_POINTER`, or `RATJSON_ERR_INVALID_NUMBER` (including overflow to infinity).
  */
 uint32_t ratjson_parse_f64(const uint8_t *raw, size_t raw_len, double *out_val);
+
+/**
+ * Evaluates a JSONPath expression against `doc` and `data`, returning tape node indices
+ * in deterministic document order.
+ *
+ * Always initializes `*out_count = 0` on entry when `out_count` is non-NULL.
+ * Returns `RATJSON_ERR_NULL_POINTER` if `doc` or `out_count` is NULL, `len > 0 && data == NULL`,
+ * `expr_len > 0 && expr == NULL`, or `out_cap > 0 && out_indices == NULL`.
+ * On success, writes the total match count to `*out_count`, copies `min(total, out_cap)`
+ * indices into `out_indices` when `out_cap > 0`, and returns `RATJSON_ERR_OK`. Pass
+ * `out_indices == NULL && out_cap == 0` to query the exact match count in a first pass.
+ * Returns `RATJSON_ERR_INVALID_JSONPATH` on malformed expressions or `RATJSON_ERR_NODE_LIMIT`
+ * if intermediate/result matches exceed the node cap.
+ */
+uint32_t ratjson_query_jsonpath(
+    const RatJsonDoc *doc,
+    const uint8_t *data,
+    size_t len,
+    const uint8_t *expr,
+    size_t expr_len,
+    size_t *out_indices,
+    size_t out_cap,
+    size_t *out_count
+);
 
 #ifdef __cplusplus
 }

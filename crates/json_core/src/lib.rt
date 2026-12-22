@@ -14,6 +14,7 @@
 #![total(derives)]
 
 mod diff;
+mod jsonpath;
 mod keys;
 mod num;
 mod options;
@@ -28,6 +29,7 @@ mod utf8;
 mod tests;
 
 pub use diff::{diff_tapes, format_diff_json};
+pub use jsonpath::query_jsonpath;
 pub use num::{parse_f64, parse_i64, parse_u64};
 pub use options::{parse_with_options, validate_jsonl_line, validate_with_options};
 pub use parser::{parse, parse_with_limits, validate, validate_with_limits};
@@ -37,7 +39,8 @@ pub use serialize::{
 };
 pub use types::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, DIFF_ADDED, DIFF_CHANGED, DIFF_REMOVED, DiffEntry,
-    ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_DUPLICATE_KEY, ERR_INVALID_ESCAPE, ERR_INVALID_LITERAL,
+    ERR_CONTROL_CHAR, ERR_DEPTH_LIMIT, ERR_DUPLICATE_KEY, ERR_INVALID_ESCAPE,
+    ERR_INVALID_JSONPATH, ERR_INVALID_LITERAL,
     ERR_INVALID_NUMBER, ERR_INVALID_POINTER, ERR_INVALID_SURROGATE, ERR_INVALID_UTF8,
     ERR_NODE_LIMIT, ERR_NOT_FOUND, ERR_NULL_POINTER, ERR_OK, ERR_TRAILING_DATA,
     ERR_UNEXPECTED_BYTE, ERR_UNEXPECTED_EOF, FLAG_HAS_ESCAPE, FLAG_IS_FLOAT, JsonError,

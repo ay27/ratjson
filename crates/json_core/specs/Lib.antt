@@ -31,3 +31,7 @@ valid_nodes input_len nodes =
 
 abbrev pub valid_tape : ℕ → types-Tape → Type 0
 valid_tape input_len tape = valid_nodes input_len tape.nodes
+
+abbrev pub all_lt : ℕ → List ℕ → Type 0
+all_lt bound xs =
+  (i : ℕ) → (v : ℕ) → get_elem? xs i ≡ Some v → v < bound

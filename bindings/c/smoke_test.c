@@ -48,6 +48,15 @@ typedef uint32_t (*fn_diff_t)(
     const uint8_t *, size_t, const uint8_t *, size_t, uint32_t *, RatJsonBuf **);
 typedef uint32_t (*fn_parse_i64_t)(const uint8_t *, size_t, int64_t *);
 typedef uint32_t (*fn_parse_f64_t)(const uint8_t *, size_t, double *);
+typedef uint32_t (*fn_query_jsonpath_t)(
+    const RatJsonDoc *,
+    const uint8_t *,
+    size_t,
+    const uint8_t *,
+    size_t,
+    size_t *,
+    size_t,
+    size_t *);
 
 static int buf_contains(const uint8_t *ptr, size_t len, const char *needle) {
     size_t nlen = strlen(needle);
@@ -119,6 +128,7 @@ int main(int argc, char **argv) {
     fn_diff_t p_diff;
     fn_parse_i64_t p_parse_i64;
     fn_parse_f64_t p_parse_f64;
+    fn_query_jsonpath_t p_query_jsonpath;
 
     BIND_SYM(handle, p_version, "ratjson_version");
     BIND_SYM(handle, p_validate, "ratjson_validate");
@@ -139,9 +149,10 @@ int main(int argc, char **argv) {
     BIND_SYM(handle, p_diff, "ratjson_diff");
     BIND_SYM(handle, p_parse_i64, "ratjson_parse_i64");
     BIND_SYM(handle, p_parse_f64, "ratjson_parse_f64");
+    BIND_SYM(handle, p_query_jsonpath, "ratjson_query_jsonpath");
 
     /* 1. Version & NULL handle guards */
-    CHECK(RATJSON_VERSION == 0x000300u);
+    CHECK(RATJSON_VERSION == 0x000400u);
     CHECK(p_version() == RATJSON_VERSION);
     CHECK(p_node_count(NULL) == 0);
     CHECK(p_max_depth(NULL) == 0);
@@ -501,6 +512,152 @@ int main(int argc, char **argv) {
     CHECK(p_parse_f64(NULL, 0, &fv) == RATJSON_ERR_INVALID_NUMBER);
     CHECK(p_parse_f64(NULL, 2, &fv) == RATJSON_ERR_NULL_POINTER);
     CHECK(p_parse_f64((const uint8_t *)"1.0", 3, NULL) == RATJSON_ERR_NULL_POINTER);
+
+    /* 12. query_jsonpath (2-pass, 1-pass, partial cap, recursive descent, negative/slice, errors, NULL guards) */
+    const char *jp_doc_src =
+        "{\"items\":[{\"id\":1,\"name\":\"alpha\"},{\"id\":2,\"name\":\"beta\"},{\"id\":3,\"name\":\"gamma\"},{\"id\":4,\"name\":\"delta\"}],\"extra\":{\"name\":\"omega\"}}";
+    const uint8_t *jp_doc_bytes = (const uint8_t *)jp_doc_src;
+    size_t jp_doc_len = strlen(jp_doc_src);
+    RatJsonDoc *jp_doc = p_parse(jp_doc_bytes, jp_doc_len, &err_code, &err_off);
+    CHECK(jp_doc != NULL && err_code == RATJSON_ERR_OK);
+    const RatJsonNode *jp_nodes = p_nodes_ptr(jp_doc);
+    CHECK(jp_nodes != NULL);
+
+    const char *q_ids = "$.items[*].id";
+    size_t jp_count = 99;
+    CHECK(p_query_jsonpath(
+              jp_doc, jp_doc_bytes, jp_doc_len, (const uint8_t *)q_ids, strlen(q_ids), NULL, 0, &jp_count) ==
+          RATJSON_ERR_OK);
+    CHECK(jp_count == 4);
+
+    size_t jp_buf[8];
+    memset(jp_buf, 0xAA, sizeof(jp_buf));
+    size_t sentinel = jp_buf[7];
+    jp_count = 0;
+    CHECK(p_query_jsonpath(
+              jp_doc, jp_doc_bytes, jp_doc_len, (const uint8_t *)q_ids, strlen(q_ids), jp_buf, 4, &jp_count) ==
+          RATJSON_ERR_OK);
+    CHECK(jp_count == 4);
+    const char *exp_ids[4] = {"1", "2", "3", "4"};
+    for (size_t k = 0; k < 4; k++) {
+        const RatJsonNode *nd = &jp_nodes[jp_buf[k]];
+        CHECK(nd->tag == RATJSON_TAG_NUMBER);
+        CHECK(nd->end - nd->start == 1);
+        CHECK(memcmp(jp_doc_src + nd->start, exp_ids[k], 1) == 0);
+    }
+
+    /* Partial output buffer still reports total match count and leaves tail untouched. */
+    jp_buf[2] = sentinel;
+    CHECK(p_query_jsonpath(
+              jp_doc, jp_doc_bytes, jp_doc_len, (const uint8_t *)q_ids, strlen(q_ids), jp_buf, 2, &jp_count) ==
+          RATJSON_ERR_OK);
+    CHECK(jp_count == 4);
+    CHECK(jp_buf[2] == sentinel);
+    CHECK(memcmp(jp_doc_src + jp_nodes[jp_buf[0]].start, "1", 1) == 0);
+    CHECK(memcmp(jp_doc_src + jp_nodes[jp_buf[1]].start, "2", 1) == 0);
+
+    const char *q_names = "..name";
+    /* Note: JSONPath requires leading '$', verify invalid without '$' first. */
+    jp_count = 99;
+    CHECK(p_query_jsonpath(
+              jp_doc, jp_doc_bytes, jp_doc_len, (const uint8_t *)q_names, strlen(q_names), jp_buf, 8, &jp_count) ==
+          RATJSON_ERR_INVALID_JSONPATH);
+    CHECK(jp_count == 0);
+
+    const char *q_desc_names = "$..name";
+    CHECK(p_query_jsonpath(
+              jp_doc, jp_doc_bytes, jp_doc_len, (const uint8_t *)q_desc_names, strlen(q_desc_names), jp_buf, 8, &jp_count) ==
+          RATJSON_ERR_OK);
+    CHECK(jp_count == 5);
+    const char *exp_names[5] = {"alpha", "beta", "gamma", "delta", "omega"};
+    for (size_t k = 0; k < 5; k++) {
+        const RatJsonNode *nd = &jp_nodes[jp_buf[k]];
+        CHECK(nd->tag == RATJSON_TAG_STRING);
+        CHECK(nd->end - nd->start == strlen(exp_names[k]));
+        CHECK(memcmp(jp_doc_src + nd->start, exp_names[k], strlen(exp_names[k])) == 0);
+    }
+
+    const char *arr_src = "[10,20,30,40]";
+    const uint8_t *arr_bytes = (const uint8_t *)arr_src;
+    size_t arr_len = strlen(arr_src);
+    RatJsonDoc *arr_doc = p_parse(arr_bytes, arr_len, &err_code, &err_off);
+    CHECK(arr_doc != NULL && err_code == RATJSON_ERR_OK);
+    const RatJsonNode *arr_nodes = p_nodes_ptr(arr_doc);
+    CHECK(arr_nodes != NULL);
+
+    const char *q_neg = "$[-1]";
+    CHECK(p_query_jsonpath(
+              arr_doc, arr_bytes, arr_len, (const uint8_t *)q_neg, strlen(q_neg), jp_buf, 4, &jp_count) ==
+          RATJSON_ERR_OK);
+    CHECK(jp_count == 1);
+    CHECK(arr_nodes[jp_buf[0]].tag == RATJSON_TAG_NUMBER);
+    CHECK(arr_nodes[jp_buf[0]].end - arr_nodes[jp_buf[0]].start == 2);
+    CHECK(memcmp(arr_src + arr_nodes[jp_buf[0]].start, "40", 2) == 0);
+
+    const char *q_slice = "$[1:3]";
+    CHECK(p_query_jsonpath(
+              arr_doc, arr_bytes, arr_len, (const uint8_t *)q_slice, strlen(q_slice), jp_buf, 4, &jp_count) ==
+          RATJSON_ERR_OK);
+    CHECK(jp_count == 2);
+    CHECK(arr_nodes[jp_buf[0]].end - arr_nodes[jp_buf[0]].start == 2);
+    CHECK(memcmp(arr_src + arr_nodes[jp_buf[0]].start, "20", 2) == 0);
+    CHECK(arr_nodes[jp_buf[1]].end - arr_nodes[jp_buf[1]].start == 2);
+    CHECK(memcmp(arr_src + arr_nodes[jp_buf[1]].start, "30", 2) == 0);
+
+    const char *q_miss = "$.missing";
+    jp_buf[0] = sentinel;
+    jp_count = 99;
+    CHECK(p_query_jsonpath(
+              jp_doc, jp_doc_bytes, jp_doc_len, (const uint8_t *)q_miss, strlen(q_miss), jp_buf, 4, &jp_count) ==
+          RATJSON_ERR_OK);
+    CHECK(jp_count == 0);
+    CHECK(jp_buf[0] == sentinel);
+
+    /* Invalid JSONPath expressions */
+    jp_count = 99;
+    CHECK(p_query_jsonpath(jp_doc, jp_doc_bytes, jp_doc_len, NULL, 0, jp_buf, 4, &jp_count) ==
+          RATJSON_ERR_INVALID_JSONPATH);
+    CHECK(jp_count == 0);
+
+    const char *q_bad = "$[?(@.id)]";
+    jp_count = 99;
+    CHECK(p_query_jsonpath(
+              jp_doc, jp_doc_bytes, jp_doc_len, (const uint8_t *)q_bad, strlen(q_bad), jp_buf, 4, &jp_count) ==
+          RATJSON_ERR_INVALID_JSONPATH);
+    CHECK(jp_count == 0);
+
+    /* NULL guards */
+    jp_count = 99;
+    CHECK(p_query_jsonpath(
+              NULL, jp_doc_bytes, jp_doc_len, (const uint8_t *)q_ids, strlen(q_ids), jp_buf, 4, &jp_count) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(jp_count == 0);
+    CHECK(p_query_jsonpath(
+              jp_doc, jp_doc_bytes, jp_doc_len, (const uint8_t *)q_ids, strlen(q_ids), jp_buf, 4, NULL) ==
+          RATJSON_ERR_NULL_POINTER);
+    jp_count = 99;
+    CHECK(p_query_jsonpath(
+              jp_doc, NULL, 4, (const uint8_t *)q_ids, strlen(q_ids), jp_buf, 4, &jp_count) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(jp_count == 0);
+    jp_count = 99;
+    CHECK(p_query_jsonpath(
+              jp_doc, jp_doc_bytes, jp_doc_len, NULL, 3, jp_buf, 4, &jp_count) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(jp_count == 0);
+    jp_count = 99;
+    CHECK(p_query_jsonpath(
+              jp_doc, jp_doc_bytes, jp_doc_len, (const uint8_t *)q_ids, strlen(q_ids), NULL, 2, &jp_count) ==
+          RATJSON_ERR_NULL_POINTER);
+    CHECK(jp_count == 0);
+
+    /* Empty data slice with root selector '$' */
+    CHECK(p_query_jsonpath(arr_doc, NULL, 0, (const uint8_t *)"$", 1, jp_buf, 1, &jp_count) ==
+          RATJSON_ERR_OK);
+    CHECK(jp_count == 1 && jp_buf[0] == 0);
+
+    p_doc_free(arr_doc);
+    p_doc_free(jp_doc);
 
     p_doc_free(doc);
     CHECK(dlclose(handle) == 0);
